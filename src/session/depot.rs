@@ -145,6 +145,17 @@ impl Depot {
         }
     }
 
+    #[cfg(test)]
+    pub fn writing_codes(&self) -> Vec<OpCode> {
+        self.writing_operations
+            .iter()
+            .filter_map(|operation| match operation {
+                Operation::Session(operation) => Some(operation.request.get_code()),
+                Operation::Connect(_) => None,
+            })
+            .collect()
+    }
+
     pub fn has_pending_writes(&self) -> bool {
         !self.writing_slices.is_empty()
     }
