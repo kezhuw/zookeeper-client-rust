@@ -443,7 +443,7 @@ impl WatchManager {
                 if !contains[i] {
                     contains[i] = true;
                     paths[i].push(path.as_str());
-                    index = index.max(index);
+                    index = index.max(i);
                     bytes += path.len();
                     if bytes > SET_WATCHES_MAX_BYTES {
                         self.send_and_clear_watches(last_zxid, &mut paths, index, depot);
@@ -526,10 +526,11 @@ impl WatcherKind {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Weak};
 
     use asyncs::sync;
     use futures::channel::mpsc;
+    use test_case::test_case;
 
     use super::*;
 
@@ -557,5 +558,24 @@ mod tests {
             wm.cached_paths.len(),
             CACHED_PATHS_MAX,
         );
+    }
+
+    #[test_case(&[(OpCode::GetData, WatchMode::Data)], OpCode::SetWatches; "data")]
+    #[test_case(&[(OpCode::Exists, WatchMode::Data)], OpCode::SetWatches; "exist")]
+    #[test_case(&[(OpCode::GetChildren, WatchMode::Child)], OpCode::SetWatches; "child")]
+    #[test_case(&[(OpCode::AddWatch, WatchMode::PersistentNode)], OpCode::SetWatches2; "persistent")]
+    #[test_case(&[(OpCode::AddWatch, WatchMode::PersistentRecursive)], OpCode::SetWatches2; "persistent recursive")]
+    #[test_case(&[(OpCode::GetData, WatchMode::Data), (OpCode::AddWatch, WatchMode::PersistentRecursive)], OpCode::SetWatches2; "mixed")]
+    fn test_resend_watches(watches: &[(OpCode, WatchMode)], expected: OpCode) {
+        let (_state_sender, state_receiver) = sync::watch::channel(SessionState::Disconnected);
+        let mut manager = WatchManager::new(Weak::new(), state_receiver);
+        let _receivers: Vec<_> = watches
+            .iter()
+            .enumerate()
+            .map(|(i, (op_code, mode))| manager.create_watcher(&format!("/{i}"), *mode, *op_code, ErrorCode::Ok))
+            .collect();
+        let mut depot = Depot::new();
+        manager.resend_watches(0, &mut depot);
+        assert_eq!(depot.writing_codes(), vec![expected]);
     }
 }
