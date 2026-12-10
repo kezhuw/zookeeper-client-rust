@@ -937,6 +937,30 @@ async fn test_multi_watching() {
 
 #[asyncs::test]
 #[test_log::test]
+async fn test_max_request_size() {
+    let cluster = Cluster::new().await;
+    let client = cluster.custom_client(None, |connector| connector.with_max_request_size(1024)).await.unwrap();
+    client.create("/a", Default::default(), PERSISTENT_OPEN).await.unwrap();
+
+    // xid(4) + opcode(4) + path(4 + 2) + data(4 + n) + version(4)
+    let data = vec![0u8; 1024 - 22];
+    client.set_data("/a", &data, None).await.unwrap();
+
+    let data = vec![0u8; 1024 - 22 + 1];
+    assert_that!(client.set_data("/a", &data, None).await.unwrap_err())
+        .is_equal_to(zk::Error::BadArguments(&"request exceeds max request size"));
+    let mut writer = client.new_multi_writer();
+    writer.add_set_data("/a", &data, None).unwrap();
+    assert_that!(writer.commit().await.unwrap_err()).is_equal_to(zk::MultiWriteError::RequestFailed {
+        source: zk::Error::BadArguments(&"request exceeds max request size"),
+    });
+
+    assert_that!(client.state()).is_equal_to(zk::SessionState::SyncConnected);
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(vec![0u8; 1024 - 22]);
+}
+
+#[asyncs::test]
+#[test_log::test]
 async fn test_check_writer() {
     let cluster = Cluster::new().await;
     let client = cluster.client(None).await;
