@@ -80,6 +80,9 @@ impl Depot {
                 operation.responser.send(Err(err.clone()));
             }
         });
+        self.pending_operations.drain(..).for_each(|operation| {
+            operation.responser.send(Err(err.clone()));
+        });
         self.unwatching_paths.clear();
         self.writing_slices.clear();
         self.watching_paths.clear();
@@ -273,5 +276,25 @@ impl Depot {
             self.writing_slices[0] = IoSlice::new(rest);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::FutureExt;
+
+    use super::*;
+
+    #[test]
+    fn test_error_fails_operations_queued_behind_sasl() {
+        let mut depot = Depot::new();
+        depot.push_sasl(b"token");
+        let (operation, receiver) = SessionOperation::new(OpCode::Sync, &"/a").with_responser();
+        depot.push_session(operation);
+
+        depot.error(&Error::ConnectionLoss);
+        depot.reset();
+
+        assert_eq!(receiver.now_or_never().unwrap().unwrap_err(), Error::ConnectionLoss);
     }
 }
