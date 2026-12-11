@@ -289,6 +289,9 @@ impl Session {
         let err = self.serve_session(endpoints, &mut conn, buf, depot, requester).await.unwrap_err();
         self.resolve_serve_error(&err);
         info!("enter state {} due to {}", self.session_state, err);
+        // The outcome of a request in flight on a broken connection is unknown whatever broke it,
+        // so report ConnectionLoss to let callers retry, as the Java client does.
+        let err = if self.session_state == SessionState::Disconnected { Error::ConnectionLoss } else { err };
         depot.error(&err);
     }
 

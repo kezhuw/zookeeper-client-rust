@@ -741,6 +741,7 @@ async fn test_multi_async_order() {
 #[derive(Clone, PartialEq, Eq)]
 enum ForwardCommand {
     DisconnectAfterXidResponse { xid: i32 },
+    DropServerPackets,
 }
 
 #[derive(Clone)]
@@ -762,6 +763,10 @@ impl ConnectionInterceptor {
             },
             _ => false,
         }
+    }
+
+    fn is(&self, command: ForwardCommand) -> bool {
+        self.command.lock().unwrap().as_ref() == Some(&command)
     }
 
     fn intercept(&self, command: ForwardCommand) {
@@ -846,10 +851,14 @@ impl PortForwarder {
 
         loop {
             select! {
-                Some(packet) = client_packets.next() => {
+                packet = client_packets.next() => {
+                    let Some(packet) = packet else { break };
                     Self::write_packet(&mut server_writer, packet.as_slice()).await.ignore();
                 }
                 Some((packet, header)) = server_packets.next() => {
+                    if interceptor.is(ForwardCommand::DropServerPackets) {
+                        continue;
+                    }
                     Self::write_packet(&mut client_writer, packet.as_slice()).await.ignore();
                     if interceptor.consume(ForwardCommand::DisconnectAfterXidResponse { xid: header.xid }) {
                         break;
@@ -957,6 +966,33 @@ async fn test_max_request_size() {
 
     assert_that!(client.state()).is_equal_to(zk::SessionState::SyncConnected);
     assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(vec![0u8; 1024 - 22]);
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_connection_loss_on_unresponsive_server() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+
+    let client = zk::Client::connector()
+        .with_session_timeout(Duration::from_secs(6))
+        .connect(&forwarder.local_addr().to_string())
+        .await
+        .unwrap();
+    let mut state_watcher = client.state_watcher();
+    client.create("/a", "a0".as_bytes(), PERSISTENT_OPEN).await.unwrap();
+
+    // Server still gets requests, but its replies never come back.
+    forwarder.interceptor().unwrap().intercept(ForwardCommand::DropServerPackets);
+    assert_that!(client.set_data("/a", "a1".as_bytes(), None).await.unwrap_err())
+        .is_equal_to(zk::Error::ConnectionLoss);
+
+    state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
+    // The request failed with ConnectionLoss, though it did take effect.
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to("a1".as_bytes().to_vec());
 }
 
 #[asyncs::test]
