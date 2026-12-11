@@ -216,6 +216,7 @@ struct SessionShared {
     version: Version,
     session: SessionInfo,
     session_timeout: Duration,
+    max_request_size: usize,
     requester: Arc<mpsc::UnboundedSender<Request>>,
     state_watcher: StateWatcher,
 }
@@ -269,10 +270,18 @@ impl Client {
         version: Version,
         session: SessionInfo,
         timeout: Duration,
+        max_request_size: usize,
         requester: Arc<mpsc::UnboundedSender<Request>>,
         state_watcher: StateWatcher,
     ) -> Client {
-        let shared = Arc::new(SessionShared { version, session, session_timeout: timeout, requester, state_watcher });
+        let shared = Arc::new(SessionShared {
+            version,
+            session,
+            session_timeout: timeout,
+            max_request_size,
+            requester,
+            state_watcher,
+        });
         Client { chroot, shared }
     }
 
@@ -348,7 +357,13 @@ impl Client {
     }
 
     fn send_marshalled_request(&self, request: MarshalledRequest) -> StateReceiver {
+        // Excludes the 4-byte length prefix, as servers check the rest against `jute.maxbuffer`.
+        let oversized = request.as_slice().len() - 4 > self.shared.max_request_size;
         let (operation, receiver) = SessionOperation::new_marshalled(request).with_responser();
+        if oversized {
+            operation.responser.send(Err(Error::BadArguments(&"request exceeds max request size")));
+            return receiver;
+        }
         if let Err(err) = self.shared.requester.unbounded_send(operation.into()) {
             let state = self.state();
             err.into_inner().into_responser().send(Err(state.to_error()));
@@ -1653,6 +1668,7 @@ pub struct Connector {
     server_version: Version,
     session_timeout: Duration,
     connection_timeout: Duration,
+    max_request_size: usize,
 }
 
 impl Connector {
@@ -1670,6 +1686,7 @@ impl Connector {
             server_version: Version(u32::MAX, u32::MAX, u32::MAX),
             session_timeout: Duration::ZERO,
             connection_timeout: Duration::ZERO,
+            max_request_size: usize::MAX,
         }
     }
 
@@ -1686,6 +1703,16 @@ impl Connector {
     /// Defaults to `2/5` of session timeout.
     pub fn with_connection_timeout(mut self, timeout: Duration) -> Self {
         self.connection_timeout = timeout;
+        self
+    }
+
+    /// Fails requests larger than `size` bytes with [Error::BadArguments] without sending them.
+    ///
+    /// A server closes the connection on a request larger than its `jute.maxbuffer`, which fails
+    /// every other request in flight, so set this to that value (`1048575` by default). Defaults to
+    /// unlimited.
+    pub fn with_max_request_size(mut self, size: usize) -> Self {
+        self.max_request_size = size;
         self
     }
 
@@ -1787,8 +1814,15 @@ impl Connector {
         asyncs::spawn(async move {
             session.serve(endpoints, conn, buf, depot, receiver).await;
         });
-        let client =
-            Client::new(chroot.to_owned(), self.server_version, session_info, session_timeout, sender, state_watcher);
+        let client = Client::new(
+            chroot.to_owned(),
+            self.server_version,
+            session_info,
+            session_timeout,
+            self.max_request_size,
+            sender,
+            state_watcher,
+        );
         Ok(client)
     }
 
