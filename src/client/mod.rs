@@ -1669,6 +1669,7 @@ pub struct Connector {
     session_timeout: Duration,
     connection_timeout: Duration,
     max_request_size: usize,
+    max_reconnect_backoff: Duration,
 }
 
 impl Connector {
@@ -1687,6 +1688,7 @@ impl Connector {
             session_timeout: Duration::ZERO,
             connection_timeout: Duration::ZERO,
             max_request_size: usize::MAX,
+            max_reconnect_backoff: IterableEndpoints::DEFAULT_MAX_BACKOFF,
         }
     }
 
@@ -1713,6 +1715,16 @@ impl Connector {
     /// unlimited.
     pub fn with_max_request_size(mut self, size: usize) -> Self {
         self.max_request_size = size;
+        self
+    }
+
+    /// Caps the backoff between rounds of tries over all servers while reconnecting.
+    ///
+    /// The backoff doubles each round up to this cap, and never past the session deadline. A
+    /// lower cap finds a server that comes back sooner, at the cost of more connect attempts.
+    /// [Duration::MAX] leaves the doubling uncapped. Defaults to 1s, close to the Java client.
+    pub fn with_max_reconnect_backoff(mut self, backoff: Duration) -> Self {
+        self.max_reconnect_backoff = backoff;
         self
     }
 
@@ -1799,6 +1811,7 @@ impl Connector {
         let sender = Arc::new(sender);
         let mut session = builder.build(Arc::downgrade(&sender))?;
         let mut endpoints = IterableEndpoints::from(endpoints.as_slice());
+        endpoints.set_max_backoff(self.max_reconnect_backoff);
         endpoints.reset();
         if !self.fail_eagerly {
             endpoints.cycle();
