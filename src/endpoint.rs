@@ -183,6 +183,8 @@ pub struct Index {
 }
 
 impl IterableEndpoints {
+    const MAX_BACKOFF: Duration = Duration::from_secs(1);
+
     pub fn new(endpoints: impl Into<Vec<Endpoint>>) -> Self {
         Self { cycle: false, start: 0, next: 0, endpoints: endpoints.into() }
     }
@@ -234,7 +236,10 @@ impl IterableEndpoints {
         if index.offset == 0 {
             let jitter = Duration::from_millis(fastrand::u32(0..100).into());
             let base = Duration::from_millis(1000).min(unit * size as u32);
-            base.saturating_mul(2u32.saturating_pow(index.cycles as u32 - 1)).saturating_add(jitter)
+            // Cap the backoff so a server that comes back is found well within a session
+            // timeout, like the Java client's one second pause between rounds.
+            let backoff = base.saturating_mul(2u32.saturating_pow(index.cycles as u32 - 1));
+            backoff.min(Self::MAX_BACKOFF).saturating_add(jitter)
         } else {
             let jitter = Duration::from_millis(fastrand::u32(0..50).into());
             (unit * (index.offset as u32)) / 2 + jitter
@@ -372,9 +377,15 @@ mod tests {
             endpoints.step();
         }
         let (_endpoint, delay) = endpoints.next_with_delay(Duration::from_secs(10)).unwrap();
-        assert_that!(delay).is_equal_to(Duration::from_secs(10));
+        assert_that!(delay).is_at_least(IterableEndpoints::MAX_BACKOFF);
+        assert_that!(delay).is_less_than(IterableEndpoints::MAX_BACKOFF + Duration::from_millis(100));
         let (_endpoint, delay) = endpoints.next_with_delay(Duration::from_secs(10)).unwrap();
-        assert_that!(delay).is_less_than(Duration::from_secs(10));
+        assert_that!(delay).is_less_than(Duration::from_secs(1));
+        while endpoints.index().unwrap().offset != 0 {
+            endpoints.step();
+        }
+        let (_endpoint, delay) = endpoints.next_with_delay(Duration::from_millis(300)).unwrap();
+        assert_that!(delay).is_equal_to(Duration::from_millis(300));
     }
 
     #[test]
