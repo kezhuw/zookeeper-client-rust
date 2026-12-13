@@ -62,10 +62,11 @@ pub fn validate_path<'a>(chroot: Chroot<'a>, path: &'a str, allow_trailing_slash
 
 pub fn strip_root_path<'a>(server_path: &'a str, root: &str) -> Result<&'a str, Error> {
     if let Some(client_path) = server_path.strip_prefix(root) {
-        if client_path.is_empty() {
+        if !client_path.is_empty() {
+            return Ok(client_path);
+        } else if !root.is_empty() {
             return Ok(&server_path[..1]);
         }
-        return Ok(client_path);
     }
     Err(Error::UnexpectedError(format!("server path {server_path} is not descendant of root {root}")))
 }
@@ -158,6 +159,10 @@ mod tests {
         assert_eq!(
             strip_root_path("/abc/efg", "/abcd").unwrap_err(),
             Error::UnexpectedError("server path /abc/efg is not descendant of root /abcd".to_string())
+        );
+        assert_eq!(
+            strip_root_path("", "").unwrap_err(),
+            Error::UnexpectedError("server path  is not descendant of root ".to_string())
         );
     }
 
