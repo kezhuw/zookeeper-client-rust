@@ -11,6 +11,7 @@ use tracing::warn;
 use super::{NoHostnameVerificationServerCertVerifier, TlsCerts, TlsClientOptions, TlsDynamicCerts, TlsInnerCerts};
 use crate::client::Result;
 use crate::error::Error;
+use crate::util;
 
 struct TlsDynamicConnector {
     config: RwLock<(u64, Arc<ClientConfig>)>,
@@ -163,7 +164,7 @@ impl TlsClient {
     }
 
     pub async fn connect(&self, host: &str, port: u16) -> std::io::Result<TlsStream<TcpStream>> {
-        let stream = TcpStream::connect((host, port)).await?;
+        let stream = util::connect_tcp(host, port).await?;
         let domain = ServerName::try_from(host).unwrap().to_owned();
         self.inner.connect(domain, stream).await
     }
@@ -360,8 +361,9 @@ mod tests {
 
         let client = options.into_client().unwrap();
 
-        let (_server_stream, _client_stream) =
+        let (_server_stream, client_stream) =
             join!(listener.accept(), async { client.connect(host, listener.local_port()).await.unwrap() });
+        assert!(client_stream.get_ref().0.nodelay().unwrap());
     }
 
     #[asyncs::test]

@@ -1,3 +1,6 @@
+use async_net::TcpStream;
+use tracing::warn;
+
 use crate::chroot::Chroot;
 use crate::error::Error;
 
@@ -79,6 +82,16 @@ pub fn drain_root_path(server_path: &mut String, root: &str) -> Result<(), Error
         return Ok(());
     }
     Err(Error::UnexpectedError(format!("server path {server_path} is not descendant of root {root}")))
+}
+
+/// Connects to `host:port` with `TCP_NODELAY` set.
+pub async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect((host, port)).await?;
+    // Requests are small and pipelined, so do not let Nagle's algorithm hold them back.
+    if let Err(err) = stream.set_nodelay(true) {
+        warn!("fail to set TCP_NODELAY on connection to {}:{}: {}", host, port, err);
+    }
+    Ok(stream)
 }
 
 #[allow(dead_code)]
