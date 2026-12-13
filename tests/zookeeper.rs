@@ -14,7 +14,7 @@ use async_io::Timer;
 use async_net::{TcpListener, TcpStream};
 use asyncs::select;
 use asyncs::task::TaskHandle;
-use bytes::Buf;
+use bytes::{Buf, BufMut};
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures::prelude::*;
 use ignore_result::Ignore;
@@ -198,6 +198,94 @@ async fn test_connect_session_expired() {
 
     assert_that!(cluster.custom_client(None, |connector| connector.with_session(session)).await.unwrap_err())
         .is_equal_to(zk::Error::SessionExpired);
+}
+
+#[rstest]
+#[case::max(Duration::MAX)]
+#[case::days_30(Duration::from_secs(30 * 24 * 3600))]
+#[asyncs::test]
+#[test_log::test]
+async fn test_connect_session_timeout_too_large(#[case] timeout: Duration) {
+    assert_that!(zk::Client::connector()
+        .with_session_timeout(timeout)
+        .with_fail_eagerly()
+        .connect("127.0.0.1:100")
+        .await
+        .unwrap_err())
+    .is_equal_to(zk::Error::BadArguments(&"session timeout must not exceed i32::MAX milliseconds"));
+}
+
+/// Reads a `ConnectRequest` and returns its session timeout and session id.
+async fn read_connect_request(stream: &mut TcpStream) -> (i32, i64) {
+    let packet = PortForwarder::read_packet(stream).await.unwrap();
+    let mut buf = &packet[12..];
+    (buf.get_i32(), buf.get_i64())
+}
+
+async fn write_connect_response(stream: &mut TcpStream, timeout: i32, session_id: i64) {
+    let mut packet = vec![];
+    packet.put_i32(0);
+    packet.put_i32(timeout);
+    packet.put_i64(session_id);
+    packet.put_i32(16);
+    packet.put_slice(&[1; 16]);
+    packet.put_u8(0);
+    PortForwarder::write_packet(stream, &packet).await.unwrap();
+}
+
+/// Replies the ping that client sends right after session established.
+async fn reply_ping(stream: &mut TcpStream) {
+    let packet = PortForwarder::read_packet(stream).await.unwrap();
+    assert_that!((&packet[..]).get_i32()).is_equal_to(-2);
+    let mut reply = vec![];
+    reply.put_i32(-2);
+    reply.put_i64(0);
+    reply.put_i32(0);
+    PortForwarder::write_packet(stream, &reply).await.unwrap();
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_connect_session_timeout_renegotiated() {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let connecting = asyncs::spawn(async move {
+        zk::Client::connector().with_session_timeout(Duration::from_secs(10)).connect(&addr).await
+    });
+
+    // This server clamps session timeout to its maxSessionTimeout.
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_that!(read_connect_request(&mut stream).await).is_equal_to((10000, 0));
+    write_connect_response(&mut stream, 4000, 1).await;
+    reply_ping(&mut stream).await;
+    let client = connecting.await.unwrap().unwrap();
+    assert_that!(client.session_timeout()).is_equal_to(Duration::from_secs(4));
+
+    // Next server grants the requested session timeout.
+    drop(stream);
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_that!(read_connect_request(&mut stream).await).is_equal_to((10000, 1));
+    write_connect_response(&mut stream, 10000, 1).await;
+    reply_ping(&mut stream).await;
+    client.state_watcher().wait(zk::SessionState::SyncConnected, None).await;
+    assert_that!(client.session_timeout()).is_equal_to(Duration::from_secs(10));
+}
+
+#[rstest]
+#[case::zero(0)]
+#[case::negative(-1)]
+#[asyncs::test]
+#[test_log::test]
+async fn test_connect_session_expired_on_nonpositive_timeout(#[case] timeout: i32) {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let connecting = asyncs::spawn(async move {
+        zk::Client::connector().with_session_timeout(Duration::from_secs(4)).connect(&addr).await
+    });
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_connect_request(&mut stream).await;
+    write_connect_response(&mut stream, timeout, 1).await;
+    assert_that!(connecting.await.unwrap().unwrap_err()).is_equal_to(zk::Error::SessionExpired);
 }
 
 #[derive(Copy, Clone)]

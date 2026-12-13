@@ -63,10 +63,6 @@ impl<'a> DeserializableRecord<'a> for ConnectResponse<'a> {
         let session_id = unsafe { buf.get_unchecked_i64() };
         if protocol_version != 0 {
             return Err(DeserializeError::UnmarshalError(format!("unsupported server version {protocol_version}")));
-        } else if session_timeout < 0 {
-            return Err(DeserializeError::UnmarshalError(format!(
-                "invalid negotiated session timeout {session_timeout}"
-            )));
         }
         let len = unsafe { buf.get_unchecked_i32() };
         if len <= 0 || len > buf.len() as i32 {
