@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::IoSlice;
 
 use futures_lite::io::AsyncWriteExt;
-use hashbrown::HashMap;
+use hashbrown::{Equivalent, HashMap};
 use strum::IntoEnumIterator;
 use tracing::debug;
 
@@ -11,6 +11,16 @@ use super::types::WatchMode;
 use super::xid::Xid;
 use crate::error::Error;
 use crate::proto::{OpCode, PredefinedXid, RemoveWatchesRequest};
+
+/// Borrowed form of `(String, WatchMode)` keys to look up watch paths without allocation.
+#[derive(Hash)]
+struct WatchKey<'a>(&'a str, WatchMode);
+
+impl Equivalent<(String, WatchMode)> for WatchKey<'_> {
+    fn equivalent(&self, key: &(String, WatchMode)) -> bool {
+        self.0 == key.0 && self.1 == key.1
+    }
+}
 
 #[derive(Default)]
 pub struct Depot {
@@ -28,9 +38,9 @@ pub struct Depot {
     sasl: bool,
     pending_operations: VecDeque<SessionOperation>,
 
-    watching_paths: HashMap<(&'static str, WatchMode), usize>,
+    watching_paths: HashMap<(String, WatchMode), usize>,
     // RemoveWatches parked while add-watch requests for the same path are in flight.
-    unwatching_paths: HashMap<(&'static str, WatchMode), MarshalledRequest>,
+    unwatching_paths: HashMap<(String, WatchMode), MarshalledRequest>,
 }
 
 impl Depot {
@@ -171,35 +181,33 @@ impl Depot {
         self.pending_authes = pending_authes;
     }
 
-    fn cancel_unwatch(&mut self, path: &'static str, mode: WatchMode) {
-        self.unwatching_paths.remove(&(path, mode));
-        self.unwatching_paths.remove(&(path, WatchMode::Any));
+    fn cancel_unwatch(&mut self, path: &str, mode: WatchMode) {
+        self.unwatching_paths.remove(&WatchKey(path, mode));
+        self.unwatching_paths.remove(&WatchKey(path, WatchMode::Any));
     }
 
     pub fn fail_watch(&mut self, path: &str, mode: WatchMode) {
-        let path = unsafe { std::mem::transmute::<&str, &'_ str>(path) };
-        let count = self.watching_paths.get_mut(&(path, mode)).unwrap();
+        let count = self.watching_paths.get_mut(&WatchKey(path, mode)).unwrap();
         *count -= 1;
         if *count == 0 {
-            self.watching_paths.remove(&(path, mode));
-            if let Some(request) = self.unwatching_paths.remove(&(path, mode)) {
+            self.watching_paths.remove(&WatchKey(path, mode));
+            if let Some(request) = self.unwatching_paths.remove(&WatchKey(path, mode)) {
                 self.push_request(SessionOperation::new_marshalled(request));
             }
             if self.has_watching_requests(path) {
                 return;
             }
-            if let Some(request) = self.unwatching_paths.remove(&(path, WatchMode::Any)) {
+            if let Some(request) = self.unwatching_paths.remove(&WatchKey(path, WatchMode::Any)) {
                 self.push_request(SessionOperation::new_marshalled(request));
             }
         }
     }
 
     pub fn succeed_watch(&mut self, path: &str, mode: WatchMode) {
-        let path = unsafe { std::mem::transmute::<&str, &'_ str>(path) };
-        let count = self.watching_paths.get_mut(&(path, mode)).unwrap();
+        let count = self.watching_paths.get_mut(&WatchKey(path, mode)).unwrap();
         *count -= 1;
         if *count == 0 {
-            self.watching_paths.remove(&(path, mode));
+            self.watching_paths.remove(&WatchKey(path, mode));
         }
         self.cancel_unwatch(path, mode);
     }
@@ -208,19 +216,17 @@ impl Depot {
         let info = operation.request.get_operation_info();
         debug!("sending request: {:?}", info);
         if let (op_code, OpStat::Watch { path, mode }) = info {
-            let path = unsafe { std::mem::transmute::<&str, &'_ str>(path) };
             if op_code == OpCode::RemoveWatches {
-                if self.watching_paths.contains_key(&(path, mode))
+                if self.watching_paths.contains_key(&WatchKey(path, mode))
                     || (mode == WatchMode::Any && self.has_watching_requests(path))
                 {
-                    self.unwatching_paths.insert((path, mode), operation.request);
+                    self.unwatching_paths.insert((path.to_owned(), mode), operation.request);
                     return;
                 }
+            } else if let Some(count) = self.watching_paths.get_mut(&WatchKey(path, mode)) {
+                *count += 1;
             } else {
-                // Overwrite old paths as they could be invalidated after reply.
-                // `HashMap::insert` does not update the key in case it is present, so we have to remove it first.
-                let count = self.watching_paths.remove(&(path, mode)).unwrap_or(0) + 1;
-                self.watching_paths.insert((path, mode), count);
+                self.watching_paths.insert((path.to_owned(), mode), 1);
             }
         }
         self.push_request(operation);
@@ -235,7 +241,7 @@ impl Depot {
     pub fn has_watching_requests(&self, path: &str) -> bool {
         WatchMode::iter()
             .filter(|mode| *mode != WatchMode::Any)
-            .any(|mode| self.watching_paths.contains_key(&(path, mode)))
+            .any(|mode| self.watching_paths.contains_key(&WatchKey(path, mode)))
     }
 
     pub async fn write_to(&mut self, write: &mut (impl AsyncWriteExt + Unpin)) -> Result<(), Error> {
@@ -282,8 +288,77 @@ impl Depot {
 #[cfg(test)]
 mod tests {
     use futures::FutureExt;
+    use test_case::test_case;
 
     use super::*;
+    use crate::chroot::{Chroot, ChrootPath};
+    use crate::proto::{AddWatchMode, PersistentWatchRequest};
+
+    fn add_watch(path: &str) -> SessionOperation {
+        let path = ChrootPath::new(Chroot::default(), path, false).unwrap();
+        let request = PersistentWatchRequest { path, mode: AddWatchMode::Persistent.into() };
+        SessionOperation::new(OpCode::AddWatch, &request)
+    }
+
+    fn take_requests(depot: &mut Depot) -> Vec<MarshalledRequest> {
+        depot.writing_slices.clear();
+        depot
+            .writing_operations
+            .drain(..)
+            .map(|operation| match operation {
+                Operation::Session(operation) => operation.request,
+                Operation::Connect(_) => unreachable!(),
+            })
+            .collect()
+    }
+
+    fn watch_info(request: &MarshalledRequest) -> (OpCode, &str, WatchMode) {
+        match request.get_operation_info() {
+            (op_code, OpStat::Watch { path, mode }) => (op_code, path, mode),
+            info => panic!("expect watch request, got {info:?}"),
+        }
+    }
+
+    #[test_case(true; "watch succeeded")]
+    #[test_case(false; "watch failed")]
+    fn test_unwatch_parked_twice(succeed: bool) {
+        let mut depot = Depot::new();
+        depot.push_session(add_watch("/a"));
+        // Say two events of a dropped persistent watcher arrive before the AddWatch reply.
+        depot.push_remove_watch("/a", WatchMode::Any);
+        depot.push_remove_watch("/a", WatchMode::Any);
+        let requests = take_requests(&mut depot);
+        assert_eq!(requests.iter().map(watch_info).collect::<Vec<_>>(), [(
+            OpCode::AddWatch,
+            "/a",
+            WatchMode::PersistentNode
+        )]);
+
+        let (_, path, mode) = watch_info(&requests[0]);
+        if succeed {
+            depot.succeed_watch(path, mode);
+        } else {
+            depot.fail_watch(path, mode);
+        }
+        let requests = take_requests(&mut depot);
+        let expected = if succeed { vec![] } else { vec![(OpCode::RemoveWatches, "/a", WatchMode::Any)] };
+        assert_eq!(requests.iter().map(watch_info).collect::<Vec<_>>(), expected);
+        assert!(depot.unwatching_paths.is_empty());
+    }
+
+    #[test]
+    fn test_watch_replies_out_of_order() {
+        let mut depot = Depot::new();
+        depot.push_session(add_watch("/a"));
+        depot.push_session(add_watch("/a"));
+        for mut request in take_requests(&mut depot).into_iter().rev() {
+            let (_, path, mode) = watch_info(&request);
+            depot.succeed_watch(path, mode);
+            // Session reuses request buffer for reply body.
+            request.0.fill(0);
+        }
+        assert!(depot.watching_paths.is_empty());
+    }
 
     #[test]
     fn test_error_fails_operations_queued_behind_sasl() {

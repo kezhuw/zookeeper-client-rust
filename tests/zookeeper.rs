@@ -2010,6 +2010,40 @@ async fn test_persistent_watcher() {
 
 #[asyncs::test]
 #[test_log::test]
+async fn test_persistent_watcher_rewatch_on_busy_node() {
+    let cluster = Cluster::new().await;
+    let client = cluster.client(None).await;
+    let writer = cluster.client(None).await;
+
+    let path = "/busy";
+    client.create(path, Default::default(), PERSISTENT_OPEN).await.unwrap();
+    let _writing = asyncs::spawn(async move { while writer.set_data(path, b"busy", None).await.is_ok() {} }).attach();
+
+    let mut state_watcher = client.state_watcher();
+    let mut watcher = client.watch(path, zk::AddWatchMode::Persistent).await.unwrap();
+    for _ in 0..100 {
+        // Events arriving before the reply of the new watch have no local watcher, so each of them parks
+        // one more RemoveWatches for the path behind the in flight AddWatch.
+        let watching = client.watch(path, zk::AddWatchMode::Persistent);
+        drop(watcher);
+        watcher = watching.await.unwrap();
+        select! {
+            event = watcher.changed() => {
+                assert_eq!(event.event_type, zk::EventType::NodeDataChanged);
+                assert_eq!(event.path, path);
+            },
+            _ = Timer::after(Duration::from_secs(5)) => panic!("expect watcher to receive events"),
+        }
+    }
+
+    select! {
+        state = state_watcher.changed() => panic!("expect no state update, but got {state}"),
+        _ = Timer::after(Duration::from_millis(10)) => {},
+    }
+}
+
+#[asyncs::test]
+#[test_log::test]
 async fn test_watcher_coexist_on_same_path() {
     let cluster = Cluster::new().await;
     let client = cluster.client(None).await;
