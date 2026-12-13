@@ -52,6 +52,9 @@ impl OneshotWatcher {
 
     /// Waits for node event or session broken.
     ///
+    /// Returns a [SessionState::Closed] session event if the session task is gone without
+    /// reporting a terminal state.
+    ///
     /// # API
     /// No [SessionState::Disconnected] event as server will deliver latest data events in auto
     /// watch reset on reconnection.
@@ -81,8 +84,9 @@ impl PersistentWatcher {
 
     /// Waits for next event which could be node event or session activities.
     ///
-    /// # Panics
-    /// Panic after terminal session event received.
+    /// A terminal session event is returned once. If the session task is gone without reporting a
+    /// terminal state, a [SessionState::Closed] session event is returned instead. Later calls
+    /// block indefinitely, same as [StateWatcher::changed].
     ///
     /// # BUG
     /// Events during reconnection could be lost due to [ZOOKEEPER-4698], as events during
