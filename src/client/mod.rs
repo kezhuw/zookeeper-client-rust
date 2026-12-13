@@ -18,7 +18,7 @@ use thiserror::Error;
 use tracing::instrument;
 
 pub use self::watcher::{OneshotWatcher, PersistentWatcher, StateWatcher};
-use super::session::{Depot, MarshalledRequest, Request, Session, SessionOperation, WatchReceiver};
+use super::session::{Depot, MarshalledRequest, Request, Session, SessionOperation, SessionTask, WatchReceiver};
 use crate::acl::{Acl, Acls, AuthUser};
 use crate::chroot::{Chroot, ChrootPath, OwnedChroot};
 use crate::endpoint::{self, IterableEndpoints};
@@ -1811,9 +1811,8 @@ impl Connector {
         let mut state_watcher = StateWatcher::new(session.subscribe_state());
         // Consume all state changes so far.
         state_watcher.state();
-        asyncs::spawn(async move {
-            session.serve(endpoints, conn, buf, depot, receiver).await;
-        });
+        let task = SessionTask::new(session, depot, receiver);
+        asyncs::spawn(task.serve(endpoints, conn, buf));
         let client = Client::new(
             chroot.to_owned(),
             self.server_version,
