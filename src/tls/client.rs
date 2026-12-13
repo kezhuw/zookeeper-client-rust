@@ -4,6 +4,8 @@ use async_net::TcpStream;
 use futures_rustls::client::TlsStream;
 use futures_rustls::TlsConnector;
 use rustls::client::WebPkiServerVerifier;
+#[cfg(not(feature = "fips-only"))]
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use tracing::warn;
@@ -11,6 +13,17 @@ use tracing::warn;
 use super::{NoHostnameVerificationServerCertVerifier, TlsCerts, TlsClientOptions, TlsDynamicCerts, TlsInnerCerts};
 use crate::client::Result;
 use crate::error::Error;
+
+/// Picks the provider the deprecated `ClientConfig::builder()` picked: the process default if one
+/// is installed, otherwise aws-lc-rs, which this crate enables in rustls. Unlike the deprecated
+/// builder, it does not install aws-lc-rs as the process default.
+#[cfg(not(feature = "fips-only"))]
+fn default_provider() -> Arc<CryptoProvider> {
+    match CryptoProvider::get_default() {
+        Some(provider) => provider.clone(),
+        None => Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    }
+}
 
 struct TlsDynamicConnector {
     config: RwLock<(u64, Arc<ClientConfig>)>,
@@ -121,18 +134,17 @@ impl TlsClient {
     fn create_config(options: TlsClientOptions<TlsCerts>) -> Result<Arc<ClientConfig>> {
         let certs = options.certs;
         #[cfg(feature = "fips-only")]
-        let builder = ClientConfig::builder_with_provider(rustls::crypto::default_fips_provider().into())
-            .with_safe_default_protocol_versions()
-            .map_err(|err| Error::with_other("fail to set tls version for FIPS mode", err))?;
+        let provider = rustls::crypto::default_fips_provider().into();
         #[cfg(all(feature = "fips", not(feature = "fips-only")))]
-        let builder = match options.fips {
-            true => ClientConfig::builder_with_provider(rustls::crypto::default_fips_provider().into())
-                .with_safe_default_protocol_versions()
-                .map_err(|err| Error::with_other("fail to set tls version for FIPS mode", err))?,
-            false => ClientConfig::builder(),
+        let provider = match options.fips {
+            true => rustls::crypto::default_fips_provider().into(),
+            false => default_provider(),
         };
         #[cfg(not(feature = "fips"))]
-        let builder = ClientConfig::builder();
+        let provider = default_provider();
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| Error::with_other("fail to set tls protocol versions", err))?;
         let builder = match options.hostname_verification {
             true => {
                 let verifier = WebPkiServerVerifier::builder_with_provider(
@@ -307,8 +319,11 @@ mod tests {
 
     impl TlsListener {
         async fn listen(roots: RootCertStore, server_cert: ServerCert) -> Self {
-            let verifier = WebPkiClientVerifier::builder(roots.into()).build().unwrap();
-            let server_config = ServerConfig::builder()
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone()).build().unwrap();
+            let server_config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(
                     vec![server_cert.cert.der().clone()],
@@ -392,6 +407,30 @@ mod tests {
         let cert = X509Certificate::from_der(peer_cert[0].as_ref()).unwrap().1;
         let name = cert.subject().iter_common_name().next().unwrap();
         assert_eq!(name.as_str().unwrap(), client_name);
+    }
+
+    #[cfg(not(feature = "fips-only"))]
+    #[asyncs::test]
+    #[test_fork::fork]
+    async fn with_process_default_provider() {
+        let (ca, _listener) = listen().await;
+        let create_config = || {
+            let certs = TlsCerts::builder().with_ca(TlsCa::from_pem(&ca.pem()).unwrap()).build().unwrap();
+            TlsClient::create_config(super::TlsClientOptions {
+                certs,
+                hostname_verification: true,
+                #[cfg(feature = "fips")]
+                fips: false,
+            })
+            .unwrap()
+        };
+
+        create_config();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+
+        rustls::crypto::aws_lc_rs::default_provider().install_default().unwrap();
+        let installed = rustls::crypto::CryptoProvider::get_default().unwrap();
+        assert!(Arc::ptr_eq(installed, create_config().crypto_provider()));
     }
 
     #[cfg(feature = "fips")]
