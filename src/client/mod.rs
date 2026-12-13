@@ -1665,6 +1665,7 @@ pub struct Connector {
     readonly: bool,
     detached: bool,
     fail_eagerly: bool,
+    client_expiry: bool,
     server_version: Version,
     session_timeout: Duration,
     connection_timeout: Duration,
@@ -1685,6 +1686,7 @@ impl Connector {
             readonly: false,
             detached: false,
             fail_eagerly: false,
+            client_expiry: true,
             server_version: Version(u32::MAX, u32::MAX, u32::MAX),
             session_timeout: Duration::ZERO,
             connection_timeout: Duration::ZERO,
@@ -1806,6 +1808,28 @@ impl Connector {
         self
     }
 
+    /// Specifies whether client expires a disconnected session on its own.
+    ///
+    /// Defaults to true, which expires an existing session after `7/5` of negotiated session
+    /// timeout without hearing from servers, similar to the Java client since 3.9.3
+    /// ([ZOOKEEPER-4508][]).
+    ///
+    /// With false, client keeps reconnecting an existing session until a server answers or all
+    /// clients are dropped, like the Java client before 3.9.3. This keeps sessions that servers
+    /// still hold after a long outage, e.g. a quorum loss, as a new leader renews all sessions.
+    /// Reconnection backoff is capped at connection timeout. A new session still fails after
+    /// session timeout.
+    ///
+    /// Client expiry no longer bounds requests made while disconnected, so put a timeout on them
+    /// if needed. [Self::connect] with [Self::with_session] also waits with no bound unless
+    /// [Self::with_fail_eagerly] is on.
+    ///
+    /// [ZOOKEEPER-4508]: https://issues.apache.org/jira/browse/ZOOKEEPER-4508
+    pub fn with_client_expiry(mut self, client_expiry: bool) -> Self {
+        self.client_expiry = client_expiry;
+        self
+    }
+
     #[instrument(name = "connect", skip_all, fields(session))]
     async fn connect_internally(self, secure: bool, cluster: &str) -> Result<Client> {
         let (endpoints, chroot) = endpoint::parse_connect_string(cluster, secure)?;
@@ -1814,6 +1838,7 @@ impl Connector {
             .with_authes(self.authes)
             .with_readonly(self.readonly)
             .with_detached(self.detached)
+            .with_client_expiry(self.client_expiry)
             .with_session_timeout(self.session_timeout)
             .with_connection_timeout(self.connection_timeout)
             .with_max_response_size(self.max_response_size);
@@ -2397,5 +2422,45 @@ mod tests {
         let client2 =
             Client::connector().with_fail_eagerly().with_session(session.clone()).connect(&endpoint).await.unwrap();
         client2.create("/n2", b"", &CreateMode::Persistent.with_acls(Acls::anyone_all())).await.unwrap();
+    }
+
+    #[test_log::test(asyncs::test)]
+    async fn connect_without_client_expiry() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        use async_io::Timer;
+        use asyncs::select;
+
+        // Server that closes all connections.
+        let listener = async_net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let accepts = Arc::new(Mutex::new(Vec::new()));
+        let _server = asyncs::spawn({
+            let accepts = accepts.clone();
+            async move {
+                while let Ok((_stream, _addr)) = listener.accept().await {
+                    accepts.lock().unwrap().push(Instant::now());
+                }
+            }
+        })
+        .attach();
+
+        let connector = Client::connector().with_session_timeout(Duration::from_secs(1)).with_client_expiry(false);
+
+        // New session still times out.
+        assert_that!(connector.clone().connect(&endpoint).await.unwrap_err()).is_equal_to(Error::Timeout);
+
+        // Existing session keeps reconnecting past 7/5 of session timeout with bounded backoff.
+        accepts.lock().unwrap().clear();
+        let connecting = connector.with_session(SessionInfo::new(SessionId(1), vec![0; 16])).connect(&endpoint);
+        select! {
+            r = connecting => panic!("expect no result, got {r:?}"),
+            _ = Timer::after(Duration::from_secs(4)) => {},
+        }
+        let accepts = accepts.lock().unwrap();
+        assert_that!(*accepts.last().unwrap() - accepts[0]).is_greater_than(Duration::from_secs(3));
+        let max_gap = accepts.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert_that!(max_gap).is_less_than(Duration::from_secs(1));
     }
 }
