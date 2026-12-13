@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use asyncs::{select, sync};
-use futures::channel::mpsc;
+use futures::channel::mpsc::{self, TryRecvError};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{AsyncWriteExt, StreamExt};
@@ -202,6 +202,47 @@ pub struct Session {
     background_jobs: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
+/// Owns what the session task serves. Its drop fails all pending requests with the terminal state,
+/// after closing the session first if the task did not finish, e.g. its runtime shut down or it
+/// panicked.
+pub struct SessionTask {
+    session: Session,
+    depot: Depot,
+    requester: mpsc::UnboundedReceiver<Request>,
+}
+
+impl SessionTask {
+    pub fn new(session: Session, depot: Depot, requester: mpsc::UnboundedReceiver<Request>) -> Self {
+        Self { session, depot, requester }
+    }
+
+    pub async fn serve(mut self, endpoints: IterableEndpoints, conn: Connection, buf: Vec<u8>) {
+        self.session.serve(endpoints, conn, buf, &mut self.depot, &mut self.requester).await;
+    }
+}
+
+impl Drop for SessionTask {
+    fn drop(&mut self) {
+        if !self.session.session_state.is_terminated() {
+            warn!("session task dropped before session {} terminated", self.session.session.id);
+            self.session.change_state(SessionState::Closed);
+        }
+        let err = self.session.state_error();
+        self.requester.close();
+        loop {
+            match self.requester.try_recv() {
+                Ok(request) => {
+                    request.into_responser().send(Err(err.clone()));
+                },
+                // A sender is in the middle of pushing its request.
+                Err(TryRecvError::Empty) => std::thread::yield_now(),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+        self.depot.terminate(err);
+    }
+}
+
 impl Session {
     pub fn builder() -> Builder {
         Builder::default()
@@ -210,14 +251,6 @@ impl Session {
     fn is_readonly_allowed(&self) -> bool {
         // Session downgrade is not allowed as partitioned session will expired finally by quorum.
         self.readonly && self.session.readonly
-    }
-
-    async fn close_requester(mut requester: mpsc::UnboundedReceiver<Request>, err: &Error) {
-        requester.close();
-        while let Some(request) = requester.next().await {
-            let responser = request.into_responser();
-            responser.send(Err(err.clone()));
-        }
     }
 
     pub fn subscribe_state(&self) -> sync::watch::Receiver<SessionState> {
@@ -230,14 +263,14 @@ impl Session {
         mut endpoints: IterableEndpoints,
         conn: Connection,
         mut buf: Vec<u8>,
-        mut depot: Depot,
-        mut requester: mpsc::UnboundedReceiver<Request>,
+        depot: &mut Depot,
+        requester: &mut mpsc::UnboundedReceiver<Request>,
     ) {
         endpoints.cycle();
         endpoints.reset();
-        self.serve_once(conn, &mut endpoints, &mut buf, &mut depot, &mut requester).await;
+        self.serve_once(conn, &mut endpoints, &mut buf, depot, requester).await;
         while !self.session_state.is_terminated() {
-            let conn = match self.start(&mut endpoints, &mut buf, &mut depot).await {
+            let conn = match self.start(&mut endpoints, &mut buf, depot).await {
                 Err(err) => {
                     warn!("fail to connect to cluster {:?} due to {}", endpoints.endpoints(), err);
                     self.resolve_start_error(&err);
@@ -246,11 +279,8 @@ impl Session {
                 Ok(conn) => conn,
             };
             endpoints.reset();
-            self.serve_once(conn, &mut endpoints, &mut buf, &mut depot, &mut requester).await;
+            self.serve_once(conn, &mut endpoints, &mut buf, depot, requester).await;
         }
-        let err = self.state_error();
-        Self::close_requester(requester, &err).await;
-        depot.terminate(err);
     }
 
     fn state_error(&self) -> Error {

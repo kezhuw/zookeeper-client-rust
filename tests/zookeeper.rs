@@ -2149,6 +2149,54 @@ async fn test_client_detach() {
     cluster.custom_client(None, |connector| connector.with_session(session)).await.unwrap();
 }
 
+struct LocalPoolSpawner(futures::executor::LocalSpawner);
+
+impl asyncs::task::Spawn for LocalPoolSpawner {
+    fn spawn(&self, task: asyncs::task::Task) {
+        use futures::task::SpawnExt;
+        self.0.spawn(Box::into_pin(task.future)).unwrap();
+    }
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_client_session_task_dropped() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+    let connect_string = forwarder.local_addr().to_string();
+    let interceptor = forwarder.interceptor.clone();
+
+    // Run the session task on a pool that is dropped, as a runtime shutdown would do, while the
+    // client lives on.
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut pool = futures::executor::LocalPool::new();
+        let spawner = LocalPoolSpawner(pool.spawner());
+        let _enter = asyncs::task::enter(&spawner);
+        let client = pool.run_until(zk::Client::connector().connect(&connect_string)).unwrap();
+        let state_watcher = client.state_watcher();
+        interceptor.lock().unwrap().take().unwrap().intercept(ForwardCommand::DropServerPackets);
+        let in_flight = client.get_data("/");
+        pool.run_until_stalled();
+        let queued = client.get_data("/");
+        drop(pool);
+        sender.send((client, state_watcher, in_flight, queued)).ignore();
+    });
+    let (client, mut state_watcher, in_flight, queued) = receiver.await.unwrap();
+
+    assert_that!(client.state()).is_equal_to(zk::SessionState::Closed);
+    assert_that!(in_flight.await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(queued.await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(client.get_data("/").await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(client.mkdir("/a/b", PERSISTENT_OPEN).await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    select! {
+        state = state_watcher.changed() => assert_that!(state).is_equal_to(zk::SessionState::Closed),
+        _ = Timer::after(Duration::from_secs(5)) => panic!("expect Closed after session task dropped"),
+    }
+}
+
 #[asyncs::test]
 #[test_log::test]
 async fn test_static_semi_async_atomic_operations() {
