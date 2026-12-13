@@ -38,7 +38,7 @@ struct Parser<'a> {
 
 struct Directive<'a> {
     key: &'a str,
-    value: &'a str,
+    value: Cow<'a, str>,
     kind: ValueKind,
 }
 
@@ -123,29 +123,41 @@ impl<'a> Parser<'a> {
         Ok(Some(key))
     }
 
-    fn read_value(&mut self) -> Result<Option<(&'a str, ValueKind)>, DigestError> {
+    fn read_value(&mut self) -> Result<Option<(Cow<'a, str>, ValueKind)>, DigestError> {
         if self.skip_char('\"') {
-            let mut j = 0;
-            while j <= self.s.len() {
-                let Some((i, c)) = self.s[j..].char_indices().find(|(_i, c)| *c == '\"' || *c == '\\') else {
-                    return Err(DigestError::new_parse(format!("no quoted value \"{}", self.s)));
-                };
-                if c == '\"' {
-                    let value = &self.s[..j + i];
-                    self.s = &self.s[j + i + 1..];
+            let s = self.s;
+            let mut unescaped: Option<String> = None;
+            let mut start = 0;
+            let mut chars = s.char_indices();
+            while let Some((i, c)) = chars.next() {
+                if c == '\\' {
+                    // quoted-pair: drop the backslash and take the next char as is.
+                    unescaped.get_or_insert_with(String::new).push_str(&s[start..i]);
+                    let Some((j, _)) = chars.next() else {
+                        break;
+                    };
+                    start = j;
+                } else if c == '\"' {
+                    let value = match unescaped {
+                        None => Cow::Borrowed(&s[..i]),
+                        Some(mut value) => {
+                            value.push_str(&s[start..i]);
+                            Cow::Owned(value)
+                        },
+                    };
+                    self.s = &s[i + 1..];
                     self.skip_lws_char(',');
                     return Ok(Some((value, Quoted)));
                 }
-                j = i + 2;
             }
-            return Err(DigestError::new_parse(format!("no quoted value \"{}", self.s)));
+            return Err(DigestError::new_parse(format!("no quoted value \"{s}")));
         }
         let Some((i, c)) = self.s.char_indices().find(|(_, c)| Self::is_lws(*c) || *c == ',') else {
             let value = self.s;
             self.s = "";
-            return Ok(Some((value, Token)));
+            return Ok(Some((Cow::Borrowed(value), Token)));
         };
-        let value = &self.s[..i];
+        let value = Cow::Borrowed(&self.s[..i]);
         self.s = &self.s[i + 1..];
         if c == ',' {
             self.skip_lws();
@@ -207,29 +219,26 @@ impl<'a> Parser<'a> {
 }
 
 struct Directives<'a> {
-    directives: [Option<&'a str>; KEYS.len()],
-    realms_array: [&'a str; 4],
-    realms_vector: Vec<&'a str>,
+    directives: [Option<Cow<'a, str>>; KEYS.len()],
+    realms_array: [Cow<'a, str>; 4],
+    realms_vector: Vec<Cow<'a, str>>,
 }
 
 impl<'a> Directives<'a> {
     pub fn parse(challenge: &'a [u8]) -> Result<Self, DigestError> {
         let mut parser = Parser::new(challenge)?;
-        let mut directives = Directives {
-            directives: [None; KEYS.len()],
-            realms_array: [Default::default(); 4],
-            realms_vector: Vec::new(),
-        };
+        let mut directives =
+            Directives { directives: Default::default(), realms_array: Default::default(), realms_vector: Vec::new() };
         while let Some(directive) = parser.next()? {
             directives.add(directive)?;
         }
         Ok(directives)
     }
 
-    fn add_realm(&mut self, realm: &'a str) {
+    fn add_realm(&mut self, realm: Cow<'a, str>) {
         let Some(i) = self.realms_array.iter().position(|s| s.is_empty()) else {
             if self.realms_vector.is_empty() {
-                self.realms_vector.extend(self.realms_array.iter());
+                self.realms_vector.extend(self.realms_array.iter().cloned());
             }
             self.realms_vector.push(realm);
             return;
@@ -245,7 +254,7 @@ impl<'a> Directives<'a> {
         directive.check_value_kind(KEYS[position].1)?;
         if position == 0 {
             self.add_realm(directive.value);
-        } else if let Some(existed) = self.directives[position] {
+        } else if let Some(existed) = &self.directives[position] {
             return Err(DigestError::new_parse(format!(
                 "{} has multiple values {} and {}",
                 directive.key, existed, directive.value
@@ -258,30 +267,30 @@ impl<'a> Directives<'a> {
 
     pub fn get_charset(&self) -> Option<&str> {
         debug_assert_eq!(KEYS[5].0, "charset");
-        self.directives[5]
+        self.directives[5].as_deref()
     }
 
     pub fn get_rspauth(&self) -> Option<&str> {
         debug_assert_eq!(KEYS[8].0, "rspauth");
-        self.directives[8]
+        self.directives[8].as_deref()
     }
 
     pub fn get_algorithm(&self) -> Option<&str> {
         debug_assert_eq!(KEYS[6].0, "algorithm");
-        self.directives[6]
+        self.directives[6].as_deref()
     }
 
     pub fn get_qop(&self) -> Option<&str> {
         debug_assert_eq!(KEYS[2].0, "qop");
-        self.directives[2]
+        self.directives[2].as_deref()
     }
 
     pub fn get_nonce(&self) -> Option<&str> {
         assert_eq!(KEYS[1].0, "nonce");
-        self.directives[1]
+        self.directives[1].as_deref()
     }
 
-    pub fn get_realms(&self) -> &[&'a str] {
+    pub fn get_realms(&self) -> &[Cow<'a, str>] {
         if !self.realms_vector.is_empty() {
             return &self.realms_vector;
         }
@@ -377,8 +386,16 @@ impl DigestSession {
     fn gen_nonce() -> [u8; 32] {
         let r = fastrand::u128(0..u128::MAX);
         let mut buf = [0; 32];
-        write!(buf.as_mut_slice(), "{r:x}").unwrap();
+        write!(buf.as_mut_slice(), "{r:032x}").unwrap();
         buf
+    }
+
+    fn escape(value: &str) -> Cow<'_, str> {
+        if value.contains(['"', '\\']) {
+            Cow::Owned(value.replace('\\', r"\\").replace('"', r#"\""#))
+        } else {
+            Cow::Borrowed(value)
+        }
     }
 }
 
@@ -421,13 +438,13 @@ impl Authentication for DigestSession {
                     session.maybe_need_with::<Realm, _, _>(&EmptyProvider, |realm| Ok(realm.to_string()))?;
                 let client_realm = owned_realm.as_deref();
                 let realms = directives.get_realms();
-                let realm = if realms.is_empty() {
+                let realm: &str = if realms.is_empty() {
                     client_realm.unwrap_or("")
                 } else if realms.len() == 1 && client_realm.is_none() {
-                    realms[0]
+                    &realms[0]
                 } else if let Some(client_realm) = client_realm {
-                    if let Some(realm) = realms.iter().find(|s| **s == client_realm) {
-                        *realm
+                    if let Some(realm) = realms.iter().find(|s| *s == client_realm) {
+                        realm
                     } else {
                         return Err(DigestError::new_protocol(format!(
                             "can not choose realm {client_realm} from {realms:?}",
@@ -450,7 +467,10 @@ impl Authentication for DigestSession {
                 };
                 let response = context.client_response();
                 write!(writer,
-                    r#"username="{username}",realm="{realm}",nonce="{nonce}",cnonce="{}",nc=00000001,qop=auth,digest-uri="zookeeper/zk-sasl-md5",response={},charset="utf-8""#,
+                    r#"username="{}",realm="{}",nonce="{}",cnonce="{}",nc=00000001,qop=auth,digest-uri="zookeeper/zk-sasl-md5",response={},charset="utf-8""#,
+                    Self::escape(&username),
+                    Self::escape(realm),
+                    Self::escape(nonce),
                     unsafe { std::str::from_utf8_unchecked(cnonce.as_slice()) },
                     unsafe { std::str::from_utf8_unchecked(response.as_slice()) },
                 ).unwrap();
@@ -498,7 +518,7 @@ mod tests {
 
     use assertor::*;
 
-    use super::DigestContext;
+    use super::{DigestContext, DigestSession, Directives};
     use crate::sasl::{SaslInitiator, SaslOptions, SaslSession};
 
     const USERNAME: &str = "username";
@@ -673,5 +693,44 @@ mod tests {
         let rspauth = context.server_response();
         let challenge = format!("rspauth={}", from_utf8(rspauth.as_slice()).unwrap());
         assert_that!(session.step(challenge.as_bytes()).unwrap()).is_none();
+    }
+
+    #[test]
+    fn quoted_value_escaped() {
+        let challenge = br#"realm="zk\"sasl",nonce="a\"b\\c\"d",charset=utf-8,algorithm=md5-sess"#;
+        let mut session = SaslOptions::digest_md5(r#"user"name"#, PASSWORD).new_session("host1").unwrap();
+        let response = from_utf8(session.step(&challenge[..]).unwrap().unwrap()).unwrap();
+        assert_that!(response).contains(r#"username="user\"name",realm="zk\"sasl",nonce="a\"b\\c\"d""#);
+        let cnonce = get_directive(response, "cnonce").unwrap();
+        let context = DigestContext {
+            realm: r#"zk"sasl"#,
+            nonce: r#"a"b\c"d"#,
+            cnonce: cnonce.as_bytes(),
+            username: r#"user"name"#,
+            password: PASSWORD.as_bytes(),
+        };
+        let rspauth = context.server_response();
+        let challenge = format!("rspauth={}", from_utf8(rspauth.as_slice()).unwrap());
+        assert_that!(session.step(challenge.as_bytes()).unwrap()).is_none();
+    }
+
+    #[test]
+    fn quoted_value_escaped_multibyte() {
+        let directives = Directives::parse(r#"nonce="\éx""#.as_bytes()).unwrap();
+        assert_that!(directives.get_nonce()).is_equal_to(Some("éx"));
+    }
+
+    #[test]
+    fn quoted_value_unterminated() {
+        assert!(Directives::parse(br#"nonce="abc\""#).is_err());
+        assert!(Directives::parse(br#"nonce="abc\"#).is_err());
+    }
+
+    #[test]
+    fn cnonce_hex() {
+        for _ in 0..1000 {
+            let cnonce = DigestSession::gen_nonce();
+            assert!(cnonce.iter().all(u8::is_ascii_hexdigit), "{cnonce:?}");
+        }
     }
 }
