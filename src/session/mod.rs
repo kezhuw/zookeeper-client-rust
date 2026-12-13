@@ -6,6 +6,7 @@ mod types;
 mod watch;
 mod xid;
 
+use std::io::ErrorKind;
 use std::pin::pin;
 use std::sync::Weak;
 use std::time::{Duration, Instant};
@@ -706,7 +707,15 @@ impl Session {
         };
         let mut conn = match self.connector.connect(endpoint, deadline).await {
             Err(err) => {
-                debug!("fails in connecting to {} due to {:?}", endpoint, err);
+                // Refused, reset or timed out connections are routine while servers restart. Others,
+                // e.g. tls handshake failures, mostly come from misconfiguration, so do not hide them.
+                match err.kind() {
+                    ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::TimedOut => debug!("fails in connecting to {} due to {:?}", endpoint, err),
+                    _ => warn!("fails in connecting to {} due to {}", endpoint, err),
+                }
                 return Err(Error::ConnectionLoss);
             },
             Ok(conn) => {
