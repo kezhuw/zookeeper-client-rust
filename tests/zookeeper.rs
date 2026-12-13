@@ -15,6 +15,7 @@ use async_net::{TcpListener, TcpStream};
 use asyncs::select;
 use asyncs::task::TaskHandle;
 use bytes::Buf;
+use futures::future::try_join_all;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures::prelude::*;
 use ignore_result::Ignore;
@@ -993,6 +994,75 @@ async fn test_connection_loss_on_unresponsive_server() {
     state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
     // The request failed with ConnectionLoss, though it did take effect.
     assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to("a1".as_bytes().to_vec());
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_resend_watches_in_multiple_packets() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+
+    let client = zk::Client::connect(&forwarder.local_addr().to_string()).await.unwrap();
+    let mut state_watcher = client.state_watcher();
+    let writer = cluster.client(None).await;
+    let create = |path: &String| writer.create(path, Default::default(), PERSISTENT_OPEN);
+
+    // 5 watch kinds x 100 paths x about 610 bytes is about 300KB, so the resend needs 3 SetWatches packets.
+    let paths = |kind: &str| (0..100).map(|i| format!("/{kind}-{i}-{}", "x".repeat(600))).collect::<Vec<_>>();
+    let (data, exist, child, persistent, recursive) =
+        (paths("data"), paths("exist"), paths("child"), paths("persistent"), paths("recursive"));
+    try_join_all(data.iter().chain(&child).map(&create)).await.unwrap();
+
+    let data_watchers = try_join_all(data.iter().map(|path| client.get_and_watch_data(path))).await.unwrap();
+    let exist_watchers = try_join_all(exist.iter().map(|path| client.check_and_watch_stat(path))).await.unwrap();
+    let child_watchers = try_join_all(child.iter().map(|path| client.list_and_watch_children(path))).await.unwrap();
+    let persistent_watchers =
+        try_join_all(persistent.iter().map(|path| client.watch(path, zk::AddWatchMode::Persistent))).await.unwrap();
+    let recursive_watchers =
+        try_join_all(recursive.iter().map(|path| client.watch(path, zk::AddWatchMode::PersistentRecursive)))
+            .await
+            .unwrap();
+
+    // Drop the connection after next notification, the session stays.
+    let (_, trigger_watcher) = client.check_and_watch_stat("/trigger").await.unwrap();
+    forwarder.interceptor().unwrap().intercept(ForwardCommand::DisconnectAfterXidResponse { xid: -1 });
+    writer.create("/trigger", Default::default(), PERSISTENT_OPEN).await.unwrap();
+    trigger_watcher.changed().await;
+    state_watcher.wait(zk::SessionState::Disconnected, Some(Duration::from_secs(60))).await;
+    state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
+
+    // Requests are served after all SetWatches replies, so watches are set again from here.
+    assert_that!(client.check_stat("/trigger").await.unwrap()).is_some();
+
+    try_join_all(data.iter().map(|path| writer.set_data(path, Default::default(), None))).await.unwrap();
+    try_join_all(exist.iter().chain(&persistent).chain(&recursive).map(&create)).await.unwrap();
+    try_join_all(child.iter().map(|path| writer.create(&format!("{path}/0"), Default::default(), PERSISTENT_OPEN)))
+        .await
+        .unwrap();
+
+    for ((_, _, watcher), path) in data_watchers.into_iter().zip(&data) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeDataChanged, path));
+    }
+    for ((_, watcher), path) in exist_watchers.into_iter().zip(&exist) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeCreated, path));
+    }
+    for ((_, watcher), path) in child_watchers.into_iter().zip(&child) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeChildrenChanged, path));
+    }
+    let persistent_paths = persistent.iter().chain(&recursive);
+    for (mut watcher, path) in persistent_watchers.into_iter().chain(recursive_watchers).zip(persistent_paths) {
+        assert_eq!(watcher.changed().await, zk::WatchedEvent::new_session(zk::SessionState::Disconnected));
+        assert_eq!(watcher.changed().await, zk::WatchedEvent::new_session(zk::SessionState::SyncConnected));
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeCreated, path));
+    }
+    assert_eq!(client.state(), zk::SessionState::SyncConnected);
 }
 
 #[asyncs::test]
