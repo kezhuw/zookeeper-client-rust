@@ -41,13 +41,12 @@ impl NoHostnameVerificationServerCertVerifier {
         roots: RootCertStore,
         crls: Vec<CertificateRevocationListDer<'static>>,
         provider: &Arc<CryptoProvider>,
-    ) -> Self {
-        let crls: Vec<_> = crls
+    ) -> Result<Self, webpki::Error> {
+        let crls = crls
             .iter()
-            .map(|crl| BorrowedCertRevocationList::from_der(crl.as_ref()).unwrap().to_owned().unwrap())
-            .map(CertRevocationList::Owned)
-            .collect();
-        Self { roots, crls, supported: provider.signature_verification_algorithms }
+            .map(|crl| BorrowedCertRevocationList::from_der(crl.as_ref())?.to_owned().map(CertRevocationList::Owned))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { roots, crls, supported: provider.signature_verification_algorithms })
     }
 }
 
@@ -147,7 +146,7 @@ impl ServerCertVerifier for NoHostnameVerificationServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
