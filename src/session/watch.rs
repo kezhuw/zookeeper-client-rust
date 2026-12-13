@@ -88,7 +88,8 @@ impl OneshotReceiver {
 
     pub async fn recv(mut self) -> WatchedEvent {
         let receiver = self.receiver.take().unwrap();
-        let event = receiver.await.unwrap();
+        // The sender is dropped without an event only if the session task is gone.
+        let event = receiver.await.unwrap_or_else(|_| WatchedEvent::new_session(SessionState::Closed));
         self.unwatcher.discard();
         event
     }
@@ -99,6 +100,7 @@ pub struct PersistentReceiver {
     // `_unwatcher` is only read through `Drop`, which unregisters the watch.
     _unwatcher: Unwatcher,
     receiver: mpsc::UnboundedReceiver<WatchedEvent>,
+    terminated: bool,
 }
 
 impl PersistentReceiver {
@@ -107,11 +109,17 @@ impl PersistentReceiver {
         receiver: mpsc::UnboundedReceiver<WatchedEvent>,
         unwatch: Weak<mpsc::UnboundedSender<Request>>,
     ) -> Self {
-        PersistentReceiver { _unwatcher: Unwatcher::new(id, unwatch), receiver }
+        PersistentReceiver { _unwatcher: Unwatcher::new(id, unwatch), receiver, terminated: false }
     }
 
     pub async fn recv(&mut self) -> WatchedEvent {
-        self.receiver.next().await.unwrap()
+        if self.terminated {
+            return std::future::pending().await;
+        }
+        // The sender is dropped without a terminal event only if the session task is gone.
+        let event = self.receiver.next().await.unwrap_or_else(|| WatchedEvent::new_session(SessionState::Closed));
+        self.terminated = event.session_state.is_terminated();
+        event
     }
 }
 
@@ -485,6 +493,7 @@ mod tests {
     use std::sync::{Arc, Weak};
 
     use futures::channel::mpsc;
+    use futures::FutureExt;
     use test_case::test_case;
 
     use super::*;
@@ -530,5 +539,28 @@ mod tests {
         let mut depot = Depot::new();
         manager.resend_watches(0, &mut depot);
         assert_eq!(depot.writing_codes(), vec![expected]);
+    }
+
+    #[asyncs::test]
+    async fn test_oneshot_receiver_sender_dropped() {
+        let mut manager = WatchManager::new(Weak::new());
+        let receiver = manager.add_data_watch("/a");
+        drop(manager);
+        assert_eq!(receiver.recv().await, WatchedEvent::new_session(SessionState::Closed));
+    }
+
+    #[test_case(None, SessionState::Closed; "sender dropped")]
+    #[test_case(Some(SessionState::Expired), SessionState::Expired; "expired")]
+    #[test_case(Some(SessionState::AuthFailed), SessionState::AuthFailed; "auth failed")]
+    #[asyncs::test]
+    async fn test_persistent_receiver_after_terminal(dispatched: Option<SessionState>, expected: SessionState) {
+        let mut manager = WatchManager::new(Weak::new());
+        let mut receiver = manager.add_persistent_watch("/a", WatcherKind::PersistentRecursive);
+        if let Some(state) = dispatched {
+            manager.dispatch_session_state(state);
+        }
+        drop(manager);
+        assert_eq!(receiver.recv().await, WatchedEvent::new_session(expected));
+        assert!(receiver.recv().now_or_never().is_none());
     }
 }

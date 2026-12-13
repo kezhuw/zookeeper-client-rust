@@ -2073,6 +2073,10 @@ async fn test_session_event() {
     let event = persistent_watcher.changed().await;
     assert_eq!(event.event_type, zk::EventType::Session);
     assert_eq!(event.session_state, zk::SessionState::Expired);
+    select! {
+        _ = persistent_watcher.changed() => panic!("expect no event after terminal event"),
+        _ = Timer::after(Duration::from_millis(10)) => {},
+    }
 
     assert_eq!(event, oneshot_watcher1.changed().await);
     assert_eq!(event, oneshot_watcher2.changed().await);
@@ -2081,6 +2085,25 @@ async fn test_session_event() {
 
     // All operations will get session expired after observing it.
     assert_eq!(client.get_data("/a/no-exist-path").await.unwrap_err(), zk::Error::SessionExpired);
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_session_event_closed() {
+    let cluster = Cluster::new().await;
+    let client = cluster.client(None).await;
+
+    let (_, _, oneshot_watcher) = client.get_and_watch_data("/").await.unwrap();
+    let mut persistent_watcher = client.watch("/", zk::AddWatchMode::PersistentRecursive).await.unwrap();
+    drop(client);
+
+    let event = zk::WatchedEvent::new_session(zk::SessionState::Closed);
+    assert_eq!(event, persistent_watcher.changed().await);
+    select! {
+        _ = persistent_watcher.changed() => panic!("expect no event after terminal event"),
+        _ = Timer::after(Duration::from_millis(10)) => {},
+    }
+    assert_eq!(event, oneshot_watcher.changed().await);
 }
 
 #[asyncs::test]
