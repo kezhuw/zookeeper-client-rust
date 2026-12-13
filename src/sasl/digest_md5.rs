@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use derive_where::derive_where;
 use rsasl::callback::{Context, Request, SessionCallback, SessionData};
 use rsasl::prelude::*;
 use rsasl::property::{AuthId, Password, Realm};
@@ -9,10 +10,12 @@ use super::{Result, SaslInitiator, SaslInnerOptions, SaslOptions, SaslSession};
 /// DIGEST-MD5 SASL options.
 ///
 /// Uses [SaslOptions::digest_md5] to construct one.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+#[derive_where(Debug)]
 pub struct DigestMd5SaslOptions {
     realm: Option<Cow<'static, str>>,
     username: Cow<'static, str>,
+    #[derive_where(skip(Debug))]
     password: Cow<'static, str>,
 }
 
@@ -69,5 +72,18 @@ impl SaslInitiator for DigestMd5SaslOptions {
         let client = SASLClient::new(config);
         let session = client.start_suggested(&[Mechname::parse(b"DIGEST-MD5").unwrap()]).unwrap();
         SaslSession::new(session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Client, SaslOptions};
+
+    #[test]
+    fn debug_no_password() {
+        let options = SaslOptions::digest_md5("username", "secret-password");
+        assert!(!format!("{options:?}").contains("secret-password"));
+        let connector = Client::connector().with_sasl(options);
+        assert!(!format!("{connector:?}").contains("secret-password"));
     }
 }
