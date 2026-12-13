@@ -29,6 +29,13 @@
 //! * `tokio`: Toggle support for [tokio](https://docs.rs/tokio).
 //! * `smol`: Toggle support for [smol](https://docs.rs/smol) builtin global executor.
 //! * `async-global-executor`: Toggle support for [async-global-executor](https://docs.rs/async-global-executor).
+//!
+//! [Connector::connect] spawns the session task as above, and fails if it finds no runtime to
+//! spawn on. With `tokio`, that is the runtime polling it. That task keeps the session alive, so a
+//! runtime whose workers are all blocked longer than the connection timeout (`2/5` of session
+//! timeout by default) loses the connection, and longer than the session timeout loses the
+//! session. Latency critical applications can connect from a dedicated runtime. The returned
+//! [Client] works from any runtime.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
