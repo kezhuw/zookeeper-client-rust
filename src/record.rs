@@ -519,7 +519,8 @@ where
             return Ok(Default::default());
         }
         let n = n as usize;
-        let mut v = Vec::with_capacity(n);
+        // Each element takes at least one byte, so do not reserve more than what is left in buf.
+        let mut v = Vec::with_capacity(n.min(buf.len()));
         for _ in 0..n {
             v.push(T::deserialize(buf)?);
         }
@@ -563,5 +564,47 @@ impl UnsafeBuf for &[u8] {
         let bytes = self.get_unchecked(..LEN) as *const _ as *const [_; LEN];
         *self = self.get_unchecked(LEN..);
         i64::from_be_bytes(*bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    use super::{DeserializableRecord, DeserializeError, SerializableRecord};
+
+    thread_local! {
+        static MAX_ALLOC: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // Tracks the largest allocation per thread, so a test can check how much it reserved.
+    struct MaxAllocTracker;
+
+    unsafe impl GlobalAlloc for MaxAllocTracker {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            MAX_ALLOC.with(|max| max.set(max.get().max(layout.size())));
+            System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: MaxAllocTracker = MaxAllocTracker;
+
+    #[test]
+    fn test_vec_huge_count() {
+        let mut data = Vec::new();
+        i32::MAX.serialize(&mut data);
+        "a".serialize(&mut data);
+        let mut buf = data.as_slice();
+        MAX_ALLOC.with(|max| max.set(0));
+        let err = Vec::<String>::deserialize(&mut buf).unwrap_err();
+        assert!(matches!(err, DeserializeError::InsufficientBuf));
+        let reserved = MAX_ALLOC.with(Cell::get);
+        assert!(reserved < 1024, "reserved {reserved} bytes");
     }
 }
