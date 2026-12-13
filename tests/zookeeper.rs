@@ -4,6 +4,7 @@ use std::io::BufRead;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, future};
@@ -784,6 +785,7 @@ pub struct ReplyHeader {
 struct PortForwarder {
     local_addr: SocketAddr,
     interceptor: Arc<Mutex<Option<ConnectionInterceptor>>>,
+    refusing: Arc<AtomicBool>,
     _task: TaskHandle<()>,
 }
 
@@ -792,10 +794,15 @@ impl PortForwarder {
         let listener = TcpListener::bind(("127.0.0.1", 0u16)).await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let interceptor = Arc::new(Mutex::new(None));
+        let refusing = Arc::new(AtomicBool::new(false));
         let task = asyncs::spawn({
             let interceptor = interceptor.clone();
+            let refusing = refusing.clone();
             async move {
                 while let Ok((client_stream, _addr)) = listener.accept().await {
+                    if refusing.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let Ok(server_stream) = TcpStream::connect(addr).await else {
                         continue;
                     };
@@ -806,11 +813,16 @@ impl PortForwarder {
             }
         })
         .attach();
-        Self { local_addr, interceptor, _task: task }
+        Self { local_addr, interceptor, refusing, _task: task }
     }
 
     fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Closes new connections as if server is down.
+    fn refuse(&self, refusing: bool) {
+        self.refusing.store(refusing, Ordering::Relaxed);
     }
 
     fn interceptor(&self) -> Option<ConnectionInterceptor> {
@@ -987,6 +999,58 @@ async fn test_max_response_size() {
     // The session survives.
     assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(data);
     assert_that!(client.state()).is_equal_to(zk::SessionState::SyncConnected);
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_fail_requests_queued_while_disconnected() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+
+    let client = zk::Client::connector()
+        .with_session_timeout(Duration::from_secs(30))
+        .with_connection_timeout(Duration::from_secs(1))
+        .connect(&forwarder.local_addr().to_string())
+        .await
+        .unwrap();
+    let mut state_watcher = client.state_watcher();
+    client.create("/a", "a0".as_bytes(), PERSISTENT_OPEN).await.unwrap();
+
+    // Server goes down.
+    forwarder.refuse(true);
+    forwarder.interceptor().unwrap().intercept(ForwardCommand::DropServerPackets);
+    state_watcher.wait(zk::SessionState::Disconnected, Some(Duration::from_secs(10))).await;
+
+    // Requests fail after a failed connection attempt instead of waiting for reconnection or
+    // session expiration, except auth.
+    let auth = client.auth("digest", b"bob:xyz");
+    let requests = futures::future::join3(
+        client.get_data("/a"),
+        client.get_and_watch_data("/a"),
+        client.create("/b", Default::default(), PERSISTENT_OPEN),
+    );
+    let (get, watch, create) = select! {
+        results = requests => results,
+        _ = Timer::after(Duration::from_secs(5)) => panic!("requests made while disconnected are not failed"),
+    };
+    assert_that!(get.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+    assert_that!(watch.err()).is_equal_to(Some(zk::Error::ConnectionLoss));
+    assert_that!(create.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+
+    forwarder.refuse(false);
+    state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
+    auth.await.unwrap();
+    assert!(client.list_auth_users().await.unwrap().contains(&zk::AuthUser::new("digest", "bob")));
+
+    // Failed requests are not sent after reconnection.
+    assert_that!(client.check_stat("/b").await.unwrap()).is_none();
+
+    let (_data, _stat, watcher) = client.get_and_watch_data("/a").await.unwrap();
+    client.set_data("/a", "a1".as_bytes(), None).await.unwrap();
+    assert_that!(watcher.changed().await.event_type).is_equal_to(zk::EventType::NodeDataChanged);
 }
 
 #[asyncs::test]
