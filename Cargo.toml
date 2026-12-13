@@ -16,7 +16,7 @@ rust-version = "1.76"
 
 [features]
 default = []
-tls = ["rustls", "rustls-webpki", "rustls-pemfile", "futures-rustls"]
+tls = ["rustls", "rustls-webpki", "futures-rustls"]
 fips = ["rustls?/fips"]
 fips-only = ["fips"]
 sasl = ["sasl-gssapi", "sasl-digest-md5"]
@@ -41,7 +41,6 @@ either = "1.16.0"
 uuid = { version = "1.20.0", features = ["v4"] }
 rustls = { version =  "0.23.41", optional = true }
 rustls-webpki = { version = "0.103.13", optional = true }
-rustls-pemfile = { version = "2", optional = true }
 derive-where = "1.6.1"
 fastrand = "2.4.1"
 tracing = "0.1.44"

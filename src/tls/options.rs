@@ -2,6 +2,7 @@ use std::sync::{Arc, RwLock};
 
 use derive_where::derive_where;
 use ignore_result::Ignore;
+use rustls::pki_types::pem::{self, PemObject, SectionKind};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::RootCertStore;
 
@@ -9,7 +10,7 @@ use super::TlsClient;
 use crate::client::Result;
 use crate::Error;
 
-type PemItem = rustls_pemfile::Item;
+type PemItem = (SectionKind, Vec<u8>);
 
 /// Ca certificates and crls to authenticate peer.
 #[derive(Clone, Debug)]
@@ -22,10 +23,10 @@ impl TlsCa {
     /// Constructs [TlsCa] from pem.
     pub fn from_pem(pem: &str) -> Result<Self> {
         let mut ca = Self { roots: RootCertStore::empty(), crls: Vec::new() };
-        for r in rustls_pemfile::read_all(&mut pem.as_bytes()) {
+        for r in PemItem::pem_slice_iter(pem.as_bytes()) {
             match r {
-                Ok(PemItem::X509Certificate(cert)) => ca.roots.add(cert).ignore(),
-                Ok(PemItem::Crl(crl)) => ca.crls.push(crl),
+                Ok((SectionKind::Certificate, cert)) => ca.roots.add(cert.into()).ignore(),
+                Ok((SectionKind::Crl, crl)) => ca.crls.push(crl.into()),
                 Ok(_) => continue,
                 Err(err) => return Err(Error::with_other("fail to read ca", err)),
             }
@@ -51,15 +52,15 @@ pub struct TlsIdentity {
 impl TlsIdentity {
     /// Constructs [TlsIdentity] from pem.
     pub fn from_pem(cert: &str, key: &str) -> Result<Self> {
-        let r: Result<Vec<_>, _> = rustls_pemfile::certs(&mut cert.as_bytes()).collect();
+        let r: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(cert.as_bytes()).collect();
         let cert = match r {
             Err(err) => return Err(Error::with_other("fail to read cert", err)),
             Ok(cert) => cert,
         };
-        let key = match rustls_pemfile::private_key(&mut key.as_bytes()) {
+        let key = match PrivateKeyDer::from_pem_slice(key.as_bytes()) {
+            Err(pem::Error::NoItemsFound) => return Err(Error::BadArguments(&"no client private key")),
             Err(err) => return Err(Error::with_other("fail to read client private key", err)),
-            Ok(None) => return Err(Error::BadArguments(&"no client private key")),
-            Ok(Some(key)) => key,
+            Ok(key) => key,
         };
         Ok(Self { cert, key })
     }
@@ -342,4 +343,80 @@ pub(super) struct TlsClientOptions<Certs> {
     pub hostname_verification: bool,
     #[cfg(all(feature = "fips", not(feature = "fips-only")))]
     pub fips: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::pki_types::{CertificateRevocationListDer, PrivateKeyDer};
+    use rustls::RootCertStore;
+    use test_case::test_case;
+
+    use super::{TlsCa, TlsIdentity};
+    use crate::Error;
+
+    fn pem(label: &str, base64: &str) -> String {
+        format!("-----BEGIN {label}-----\n{base64}\n-----END {label}-----\n")
+    }
+
+    fn cert_pem(name: &str) -> (String, rcgen::Certificate) {
+        let cert = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap().cert;
+        (cert.pem(), cert)
+    }
+
+    #[test]
+    fn ca_from_pem() {
+        let (pem1, cert1) = cert_pem("ca1");
+        let (pem2, cert2) = cert_pem("ca2");
+        let unknown = pem("UNKNOWN", "!!!!");
+        let key = pem("PRIVATE KEY", "AQID");
+        let crl1 = pem("X509 CRL", "AQID");
+        let crl2 = pem("X509 CRL", "BAUG");
+        let bundle = ["subject=CN=ca1\n", &crl1, &pem1, &key, &unknown, &pem2, &crl2].concat();
+        let ca = TlsCa::from_pem(&bundle).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert1.der().clone()).unwrap();
+        roots.add(cert2.der().clone()).unwrap();
+        assert_eq!(ca.roots.roots, roots.roots);
+        let crls =
+            vec![CertificateRevocationListDer::from(vec![1, 2, 3]), CertificateRevocationListDer::from(vec![4, 5, 6])];
+        assert_eq!(ca.crls, crls);
+    }
+
+    #[test_case("RSA PRIVATE KEY", PrivateKeyDer::Pkcs1(vec![1, 2, 3].into()); "pkcs1")]
+    #[test_case("PRIVATE KEY", PrivateKeyDer::Pkcs8(vec![1, 2, 3].into()); "pkcs8")]
+    #[test_case("EC PRIVATE KEY", PrivateKeyDer::Sec1(vec![1, 2, 3].into()); "sec1")]
+    fn identity_from_pem(label: &str, expected: PrivateKeyDer<'static>) {
+        let (pem1, cert1) = cert_pem("client");
+        let (pem2, cert2) = cert_pem("ca");
+        let certs = [pem1.as_str(), &pem("PRIVATE KEY", "BAUG"), &pem2].concat();
+        // The first key is taken and nothing after it is read.
+        let key =
+            [pem1.as_str(), &pem(label, "AQID"), &pem("PRIVATE KEY", "BAUG"), "-----BEGIN CERTIFICATE-----\n"].concat();
+        let identity = TlsIdentity::from_pem(&certs, &key).unwrap();
+        assert_eq!(identity.cert, vec![cert1.der().clone(), cert2.der().clone()]);
+        assert_eq!(identity.key, expected);
+    }
+
+    #[test_case("-----BEGIN CERTIFICATE-----\nAQID\n"; "missing section end")]
+    #[test_case("-----BEGIN CERTIFICATE----\nAQID\n-----END CERTIFICATE-----\n"; "illegal section start")]
+    #[test_case("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"; "bad base64")]
+    #[test_case("-----BEGIN PUBLIC KEY-----\n!!!!\n-----END PUBLIC KEY-----\n"; "bad base64 in unused section")]
+    fn from_pem_bad_section(bad: &str) {
+        let (good, _) = cert_pem("ca");
+        let bundle = good.clone() + bad;
+        let err = TlsCa::from_pem(&bundle).unwrap_err();
+        assert!(err.to_string().starts_with("fail to read ca: "), "{err}");
+        let err = TlsIdentity::from_pem(&bundle, &pem("PRIVATE KEY", "AQID")).unwrap_err();
+        assert!(err.to_string().starts_with("fail to read cert: "), "{err}");
+        let err = TlsIdentity::from_pem(&good, bad).unwrap_err();
+        assert!(err.to_string().starts_with("fail to read client private key: "), "{err}");
+    }
+
+    #[test]
+    fn from_pem_no_items() {
+        let (cert, _) = cert_pem("client");
+        assert_eq!(TlsCa::from_pem("garbage").unwrap_err(), Error::BadArguments(&"no valid tls trust anchor in pem"));
+        assert_eq!(TlsIdentity::from_pem(&cert, &cert).unwrap_err(), Error::BadArguments(&"no client private key"));
+    }
 }
