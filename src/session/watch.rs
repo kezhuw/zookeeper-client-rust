@@ -12,7 +12,7 @@ use super::event::WatcherEvent;
 use super::request::{Operation, Request, SessionOperation};
 use super::types::{EventType, SessionState, WatchMode, WatchedEvent};
 use crate::proto::{ErrorCode, OpCode, SetWatchesRequest};
-use crate::util::{Ref, ToRef};
+use crate::util::{Ref, ShrinkSparse, ToRef};
 
 const SET_WATCHES_MAX_BYTES: usize = 128 * 1024;
 
@@ -209,6 +209,9 @@ pub struct WatchManager {
 /// Maximum number of paths kept in `cached_paths` for reuse.
 const CACHED_PATHS_MAX: usize = 1000;
 
+/// Maximum number of emptied watches kept in `cached_watches` for reuse.
+const CACHED_WATCHES_MAX: usize = 1000;
+
 impl WatchManager {
     pub fn new(requester: Weak<mpsc::UnboundedSender<Request>>) -> Self {
         WatchManager {
@@ -304,9 +307,11 @@ impl WatchManager {
             self.cached_paths.pop_front();
         }
         self.cached_paths.insert(path);
-        if watch.should_cache() {
+        if watch.should_cache() && self.cached_watches.len() < CACHED_WATCHES_MAX {
             self.cached_watches.push(watch);
         }
+        self.watches.shrink_sparse();
+        self.watching_paths.shrink_sparse();
     }
 
     pub fn dispatch_session_state(&mut self, state: SessionState) {
@@ -488,6 +493,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::util::SPARSE_MIN_CAPACITY;
 
     /// `cached_paths` stays bounded by `CACHED_PATHS_MAX` under sustained
     /// churn on unique paths.
@@ -512,6 +518,23 @@ mod tests {
             wm.cached_paths.len(),
             CACHED_PATHS_MAX,
         );
+    }
+
+    /// Removing a burst of watchers gives back the memory the burst took.
+    #[test]
+    fn watch_memory_is_released_after_watchers_are_removed() {
+        let mut wm = WatchManager::new(Weak::new());
+        let depot = Depot::new();
+        let receivers: Vec<_> =
+            (0..10 * CACHED_WATCHES_MAX).map(|i| wm.add_data_watch(&format!("/test/{i}"))).collect();
+        for receiver in receivers.iter() {
+            wm.try_remove_watcher(receiver.unwatcher.id, &depot);
+        }
+
+        assert!(wm.watches.is_empty());
+        assert!(wm.cached_watches.len() <= CACHED_WATCHES_MAX, "cached_watches.len()={}", wm.cached_watches.len());
+        assert!(wm.watches.capacity() <= SPARSE_MIN_CAPACITY, "watches.capacity()={}", wm.watches.capacity());
+        assert!(wm.watching_paths.capacity() <= SPARSE_MIN_CAPACITY);
     }
 
     #[test_case(&[(OpCode::GetData, WatchMode::Data)], OpCode::SetWatches; "data")]

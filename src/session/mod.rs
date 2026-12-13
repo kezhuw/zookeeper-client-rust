@@ -47,6 +47,10 @@ use crate::tls::TlsOptions;
 pub const PASSWORD_LEN: usize = 16;
 pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Capacity the receive buffer drops back to once it is empty and above four times this, so it
+/// does not keep the size of the largest reply for the life of the client.
+const RECV_BUF_RETAINED_CAPACITY: usize = 64 * 1024;
+
 #[derive(Default)]
 pub struct Builder {
     #[cfg(feature = "tls")]
@@ -543,6 +547,9 @@ impl Session {
         }
         let consumed_bytes = recved.len() - reading.len();
         recved.drain(..consumed_bytes);
+        if recved.is_empty() && recved.capacity() > 4 * RECV_BUF_RETAINED_CAPACITY {
+            recved.shrink_to(RECV_BUF_RETAINED_CAPACITY);
+        }
         self.last_recv = Instant::now();
         Ok(())
     }
@@ -787,5 +794,28 @@ mod tests {
 
         let mut session = Session::builder().build(Weak::new()).unwrap();
         session.handle_recv_buf(&mut i32::MAX.to_be_bytes().to_vec(), &mut depot).unwrap();
+    }
+
+    /// The receive buffer gives back the room a large reply took once that reply is consumed.
+    #[test]
+    fn recv_buf_shrinks_after_large_reply() {
+        let mut session = Session::builder().build(Weak::new()).unwrap();
+        session.session_state = SessionState::SyncConnected;
+        let mut depot = Depot::new();
+        session.send_ping(&mut depot, Instant::now());
+        futures::executor::block_on(depot.write_to(&mut Vec::new())).unwrap();
+
+        let body_len = 4 * 1024 * 1024;
+        let mut recved = Vec::with_capacity(4096);
+        // Frame length, then the reply header: xid, zxid and err.
+        recved.extend_from_slice(&(16 + body_len as i32).to_be_bytes());
+        recved.extend_from_slice(&i32::from(PredefinedXid::Ping).to_be_bytes());
+        recved.extend_from_slice(&0i64.to_be_bytes());
+        recved.extend_from_slice(&0i32.to_be_bytes());
+        recved.resize(recved.len() + body_len, 0);
+        session.handle_recv_buf(&mut recved, &mut depot).unwrap();
+
+        assert!(recved.is_empty());
+        assert!(recved.capacity() <= RECV_BUF_RETAINED_CAPACITY, "capacity {}", recved.capacity());
     }
 }

@@ -11,6 +11,7 @@ use super::types::WatchMode;
 use super::xid::Xid;
 use crate::error::Error;
 use crate::proto::{OpCode, PredefinedXid, RemoveWatchesRequest};
+use crate::util::ShrinkSparse;
 
 #[derive(Default)]
 pub struct Depot {
@@ -104,8 +105,23 @@ impl Depot {
     pub fn pop_request(&mut self, xid: i32) -> Result<SessionOperation, Error> {
         match self.written_operations.remove(&xid) {
             None => Err(Error::UnexpectedError(format!("recv response with xid {xid} but no pending request"))),
-            Some(operation) => Ok(operation),
+            Some(operation) => {
+                if self.written_operations.is_empty() {
+                    self.shrink();
+                }
+                Ok(operation)
+            },
         }
+    }
+
+    /// Gives back capacity left over from a burst once no request is in flight.
+    fn shrink(&mut self) {
+        self.writing_slices.shrink_sparse();
+        self.writing_operations.shrink_sparse();
+        self.written_operations.shrink_sparse();
+        self.pending_operations.shrink_sparse();
+        self.watching_paths.shrink_sparse();
+        self.unwatching_paths.shrink_sparse();
     }
 
     fn write_session(&mut self, mut operation: SessionOperation) {
@@ -284,6 +300,7 @@ mod tests {
     use futures::FutureExt;
 
     use super::*;
+    use crate::util::SPARSE_MIN_CAPACITY;
 
     #[test]
     fn test_error_fails_operations_queued_behind_sasl() {
@@ -296,5 +313,26 @@ mod tests {
         depot.reset();
 
         assert_eq!(receiver.now_or_never().unwrap().unwrap_err(), Error::ConnectionLoss);
+    }
+
+    /// Queues sized by a burst of requests give the memory back once the burst completes.
+    #[test]
+    fn collections_shrink_after_burst_completes() {
+        let mut depot = Depot::new();
+        for _ in 0..10 * SPARSE_MIN_CAPACITY {
+            depot.push_session(SessionOperation::new_without_body(OpCode::WhoAmI));
+        }
+        let mut written = Vec::new();
+        while depot.has_pending_writes() {
+            futures::executor::block_on(depot.write_to(&mut written)).unwrap();
+        }
+        let xids: Vec<i32> = depot.written_operations.keys().copied().collect();
+        for xid in xids {
+            depot.pop_request(xid).unwrap();
+        }
+
+        assert!(depot.writing_slices.capacity() <= SPARSE_MIN_CAPACITY);
+        assert!(depot.writing_operations.capacity() <= SPARSE_MIN_CAPACITY);
+        assert!(depot.written_operations.capacity() <= SPARSE_MIN_CAPACITY);
     }
 }
