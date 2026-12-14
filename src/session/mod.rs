@@ -59,6 +59,7 @@ pub struct Builder {
     session: Option<SessionInfo>,
     session_timeout: Duration,
     connection_timeout: Duration,
+    max_response_size: Option<usize>,
 }
 
 impl Builder {
@@ -96,6 +97,10 @@ impl Builder {
         Self { connection_timeout, ..self }
     }
 
+    pub fn with_max_response_size(self, max_response_size: usize) -> Self {
+        Self { max_response_size: Some(max_response_size), ..self }
+    }
+
     pub fn build(self, requester: Weak<mpsc::UnboundedSender<Request>>) -> Result<Session, Error> {
         let session = match self.session {
             Some(session) => {
@@ -130,6 +135,7 @@ impl Builder {
             detached: self.detached,
 
             configured_connection_timeout: self.connection_timeout,
+            max_response_size: self.max_response_size.unwrap_or(usize::MAX),
 
             last_zxid: session.last_zxid,
             last_recv: now,
@@ -166,6 +172,7 @@ pub struct Session {
     connector: Connector,
 
     configured_connection_timeout: Duration,
+    max_response_size: usize,
 
     last_zxid: i64,
     last_recv: Instant,
@@ -477,16 +484,30 @@ impl Session {
         Ok(())
     }
 
+    /// Reads the next response, but fails on a length prefix over the max response size, so the
+    /// body of an oversized response is never buffered.
+    fn try_read_response<'a>(&self, buf: &mut &'a [u8]) -> Result<Option<&'a [u8]>, Error> {
+        if let &[a, b, c, d, ..] = *buf {
+            let len = i32::from_be_bytes([a, b, c, d]);
+            if usize::try_from(len).is_ok_and(|len| len > self.max_response_size) {
+                let message = format!("response of {len} bytes exceeds max response size {}", self.max_response_size);
+                warn!("{message}");
+                return Err(Error::with_message(message));
+            }
+        }
+        Ok(record::try_deserialize::<&[u8]>(buf)?)
+    }
+
     fn handle_recv_buf(&mut self, recved: &mut Vec<u8>, depot: &mut Depot) -> Result<(), Error> {
         let mut reading = recved.as_slice();
         if self.session_state == SessionState::Disconnected {
-            if let Some(body) = record::try_deserialize::<&[u8]>(&mut reading)? {
+            if let Some(body) = self.try_read_response(&mut reading)? {
                 self.handle_connect_response(body)?;
             } else {
                 return Ok(());
             }
         }
-        while let Some(mut body) = record::try_deserialize::<&[u8]>(&mut reading)? {
+        while let Some(mut body) = self.try_read_response(&mut reading)? {
             let header: ReplyHeader = record::unmarshal(&mut body)?;
             self.handle_reply(header, body, depot)?;
         }
@@ -718,5 +739,23 @@ impl Session {
             };
         }
         Err(last_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_max_response_size() {
+        let mut depot = Depot::new();
+        let mut session = Session::builder().with_max_response_size(1024).build(Weak::new()).unwrap();
+        // Only the length prefix is in, so an oversized response fails before its body is buffered.
+        session.handle_recv_buf(&mut 1024i32.to_be_bytes().to_vec(), &mut depot).unwrap();
+        let err = session.handle_recv_buf(&mut 1025i32.to_be_bytes().to_vec(), &mut depot).unwrap_err();
+        assert_eq!(err, Error::with_message("response of 1025 bytes exceeds max response size 1024"));
+
+        let mut session = Session::builder().build(Weak::new()).unwrap();
+        session.handle_recv_buf(&mut i32::MAX.to_be_bytes().to_vec(), &mut depot).unwrap();
     }
 }

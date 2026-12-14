@@ -970,6 +970,27 @@ async fn test_max_request_size() {
 
 #[asyncs::test]
 #[test_log::test]
+async fn test_max_response_size() {
+    let cluster = Cluster::new().await;
+    let client = cluster.custom_client(None, |connector| connector.with_max_response_size(1024)).await.unwrap();
+
+    // xid(4) + zxid(8) + err(4) + data(4 + n) + stat(68)
+    let data = vec![0u8; 1024 - 88];
+    client.create("/a", &data, PERSISTENT_OPEN).await.unwrap();
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(data.clone());
+
+    // The connection drops on the oversized reply, so it fails again after reconnect.
+    client.create("/b", &[0u8; 1024 - 88 + 1], PERSISTENT_OPEN).await.unwrap();
+    assert_that!(client.get_data("/b").await.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+    assert_that!(client.get_data("/b").await.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+
+    // The session survives.
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(data);
+    assert_that!(client.state()).is_equal_to(zk::SessionState::SyncConnected);
+}
+
+#[asyncs::test]
+#[test_log::test]
 async fn test_connection_loss_on_unresponsive_server() {
     let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
 

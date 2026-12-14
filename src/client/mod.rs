@@ -1668,6 +1668,7 @@ pub struct Connector {
     server_version: Version,
     session_timeout: Duration,
     connection_timeout: Duration,
+    max_response_size: usize,
     max_request_size: usize,
     max_reconnect_backoff: Duration,
 }
@@ -1687,6 +1688,7 @@ impl Connector {
             server_version: Version(u32::MAX, u32::MAX, u32::MAX),
             session_timeout: Duration::ZERO,
             connection_timeout: Duration::ZERO,
+            max_response_size: usize::MAX,
             max_request_size: usize::MAX,
             max_reconnect_backoff: IterableEndpoints::DEFAULT_MAX_BACKOFF,
         }
@@ -1705,6 +1707,17 @@ impl Connector {
     /// Defaults to `2/5` of session timeout.
     pub fn with_connection_timeout(mut self, timeout: Duration) -> Self {
         self.connection_timeout = timeout;
+        self
+    }
+
+    /// Drops the connection on a response larger than `size` bytes, before buffering its body.
+    ///
+    /// This bounds the memory a broken server can make the client allocate. Such a response is
+    /// lost: requests in flight fail with [Error::ConnectionLoss] and the client reconnects, so a
+    /// request whose reply is over the cap fails on every try. The Java client does the same with its
+    /// `jute.maxbuffer` (`1048575` by default). Defaults to unlimited.
+    pub fn with_max_response_size(mut self, size: usize) -> Self {
+        self.max_response_size = size;
         self
     }
 
@@ -1802,7 +1815,8 @@ impl Connector {
             .with_readonly(self.readonly)
             .with_detached(self.detached)
             .with_session_timeout(self.session_timeout)
-            .with_connection_timeout(self.connection_timeout);
+            .with_connection_timeout(self.connection_timeout)
+            .with_max_response_size(self.max_response_size);
         #[cfg(feature = "tls")]
         let builder = builder.with_tls(self.tls);
         #[cfg(any(feature = "sasl-digest-md5", feature = "sasl-gssapi"))]
