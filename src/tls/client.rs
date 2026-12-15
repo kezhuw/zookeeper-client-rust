@@ -307,7 +307,9 @@ mod tests {
 
     impl TlsListener {
         async fn listen(roots: RootCertStore, server_cert: ServerCert) -> Self {
+            #[allow(deprecated)]
             let verifier = WebPkiClientVerifier::builder(roots.into()).build().unwrap();
+            #[allow(deprecated)]
             let server_config = ServerConfig::builder()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(
