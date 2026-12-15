@@ -15,6 +15,7 @@ use async_net::{TcpListener, TcpStream};
 use asyncs::select;
 use asyncs::task::TaskHandle;
 use bytes::{Buf, BufMut};
+use futures::future::try_join_all;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures::prelude::*;
 use ignore_result::Ignore;
@@ -1058,6 +1059,27 @@ async fn test_max_request_size() {
 
 #[asyncs::test]
 #[test_log::test]
+async fn test_max_response_size() {
+    let cluster = Cluster::new().await;
+    let client = cluster.custom_client(None, |connector| connector.with_max_response_size(1024)).await.unwrap();
+
+    // xid(4) + zxid(8) + err(4) + data(4 + n) + stat(68)
+    let data = vec![0u8; 1024 - 88];
+    client.create("/a", &data, PERSISTENT_OPEN).await.unwrap();
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(data.clone());
+
+    // The connection drops on the oversized reply, so it fails again after reconnect.
+    client.create("/b", &[0u8; 1024 - 88 + 1], PERSISTENT_OPEN).await.unwrap();
+    assert_that!(client.get_data("/b").await.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+    assert_that!(client.get_data("/b").await.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+
+    // The session survives.
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(data);
+    assert_that!(client.state()).is_equal_to(zk::SessionState::SyncConnected);
+}
+
+#[asyncs::test]
+#[test_log::test]
 async fn test_connection_loss_on_unresponsive_server() {
     let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
 
@@ -1081,6 +1103,75 @@ async fn test_connection_loss_on_unresponsive_server() {
     state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
     // The request failed with ConnectionLoss, though it did take effect.
     assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to("a1".as_bytes().to_vec());
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_resend_watches_in_multiple_packets() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+
+    let client = zk::Client::connect(&forwarder.local_addr().to_string()).await.unwrap();
+    let mut state_watcher = client.state_watcher();
+    let writer = cluster.client(None).await;
+    let create = |path: &String| writer.create(path, Default::default(), PERSISTENT_OPEN);
+
+    // 5 watch kinds x 100 paths x about 610 bytes is about 300KB, so the resend needs 3 SetWatches packets.
+    let paths = |kind: &str| (0..100).map(|i| format!("/{kind}-{i}-{}", "x".repeat(600))).collect::<Vec<_>>();
+    let (data, exist, child, persistent, recursive) =
+        (paths("data"), paths("exist"), paths("child"), paths("persistent"), paths("recursive"));
+    try_join_all(data.iter().chain(&child).map(&create)).await.unwrap();
+
+    let data_watchers = try_join_all(data.iter().map(|path| client.get_and_watch_data(path))).await.unwrap();
+    let exist_watchers = try_join_all(exist.iter().map(|path| client.check_and_watch_stat(path))).await.unwrap();
+    let child_watchers = try_join_all(child.iter().map(|path| client.list_and_watch_children(path))).await.unwrap();
+    let persistent_watchers =
+        try_join_all(persistent.iter().map(|path| client.watch(path, zk::AddWatchMode::Persistent))).await.unwrap();
+    let recursive_watchers =
+        try_join_all(recursive.iter().map(|path| client.watch(path, zk::AddWatchMode::PersistentRecursive)))
+            .await
+            .unwrap();
+
+    // Drop the connection after next notification, the session stays.
+    let (_, trigger_watcher) = client.check_and_watch_stat("/trigger").await.unwrap();
+    forwarder.interceptor().unwrap().intercept(ForwardCommand::DisconnectAfterXidResponse { xid: -1 });
+    writer.create("/trigger", Default::default(), PERSISTENT_OPEN).await.unwrap();
+    trigger_watcher.changed().await;
+    state_watcher.wait(zk::SessionState::Disconnected, Some(Duration::from_secs(60))).await;
+    state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
+
+    // Requests are served after all SetWatches replies, so watches are set again from here.
+    assert_that!(client.check_stat("/trigger").await.unwrap()).is_some();
+
+    try_join_all(data.iter().map(|path| writer.set_data(path, Default::default(), None))).await.unwrap();
+    try_join_all(exist.iter().chain(&persistent).chain(&recursive).map(&create)).await.unwrap();
+    try_join_all(child.iter().map(|path| writer.create(&format!("{path}/0"), Default::default(), PERSISTENT_OPEN)))
+        .await
+        .unwrap();
+
+    for ((_, _, watcher), path) in data_watchers.into_iter().zip(&data) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeDataChanged, path));
+    }
+    for ((_, watcher), path) in exist_watchers.into_iter().zip(&exist) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeCreated, path));
+    }
+    for ((_, watcher), path) in child_watchers.into_iter().zip(&child) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeChildrenChanged, path));
+    }
+    let persistent_paths = persistent.iter().chain(&recursive);
+    for (mut watcher, path) in persistent_watchers.into_iter().chain(recursive_watchers).zip(persistent_paths) {
+        assert_eq!(watcher.changed().await, zk::WatchedEvent::new_session(zk::SessionState::Disconnected));
+        assert_eq!(watcher.changed().await, zk::WatchedEvent::new_session(zk::SessionState::SyncConnected));
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeCreated, path));
+    }
+    assert_eq!(client.state(), zk::SessionState::SyncConnected);
 }
 
 #[asyncs::test]
@@ -2161,6 +2252,10 @@ async fn test_session_event() {
     let event = persistent_watcher.changed().await;
     assert_eq!(event.event_type, zk::EventType::Session);
     assert_eq!(event.session_state, zk::SessionState::Expired);
+    select! {
+        _ = persistent_watcher.changed() => panic!("expect no event after terminal event"),
+        _ = Timer::after(Duration::from_millis(10)) => {},
+    }
 
     assert_eq!(event, oneshot_watcher1.changed().await);
     assert_eq!(event, oneshot_watcher2.changed().await);
@@ -2169,6 +2264,25 @@ async fn test_session_event() {
 
     // All operations will get session expired after observing it.
     assert_eq!(client.get_data("/a/no-exist-path").await.unwrap_err(), zk::Error::SessionExpired);
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_session_event_closed() {
+    let cluster = Cluster::new().await;
+    let client = cluster.client(None).await;
+
+    let (_, _, oneshot_watcher) = client.get_and_watch_data("/").await.unwrap();
+    let mut persistent_watcher = client.watch("/", zk::AddWatchMode::PersistentRecursive).await.unwrap();
+    drop(client);
+
+    let event = zk::WatchedEvent::new_session(zk::SessionState::Closed);
+    assert_eq!(event, persistent_watcher.changed().await);
+    select! {
+        _ = persistent_watcher.changed() => panic!("expect no event after terminal event"),
+        _ = Timer::after(Duration::from_millis(10)) => {},
+    }
+    assert_eq!(event, oneshot_watcher.changed().await);
 }
 
 #[asyncs::test]
@@ -2214,6 +2328,54 @@ async fn test_client_detach() {
     assert_eq!(zk::SessionState::Closed, state_watcher.changed().await);
 
     cluster.custom_client(None, |connector| connector.with_session(session)).await.unwrap();
+}
+
+struct LocalPoolSpawner(futures::executor::LocalSpawner);
+
+impl asyncs::task::Spawn for LocalPoolSpawner {
+    fn spawn(&self, task: asyncs::task::Task) {
+        use futures::task::SpawnExt;
+        self.0.spawn(Box::into_pin(task.future)).unwrap();
+    }
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_client_session_task_dropped() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+    let connect_string = forwarder.local_addr().to_string();
+    let interceptor = forwarder.interceptor.clone();
+
+    // Run the session task on a pool that is dropped, as a runtime shutdown would do, while the
+    // client lives on.
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut pool = futures::executor::LocalPool::new();
+        let spawner = LocalPoolSpawner(pool.spawner());
+        let _enter = asyncs::task::enter(&spawner);
+        let client = pool.run_until(zk::Client::connector().connect(&connect_string)).unwrap();
+        let state_watcher = client.state_watcher();
+        interceptor.lock().unwrap().take().unwrap().intercept(ForwardCommand::DropServerPackets);
+        let in_flight = client.get_data("/");
+        pool.run_until_stalled();
+        let queued = client.get_data("/");
+        drop(pool);
+        sender.send((client, state_watcher, in_flight, queued)).ignore();
+    });
+    let (client, mut state_watcher, in_flight, queued) = receiver.await.unwrap();
+
+    assert_that!(client.state()).is_equal_to(zk::SessionState::Closed);
+    assert_that!(in_flight.await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(queued.await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(client.get_data("/").await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(client.mkdir("/a/b", PERSISTENT_OPEN).await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    select! {
+        state = state_watcher.changed() => assert_that!(state).is_equal_to(zk::SessionState::Closed),
+        _ = Timer::after(Duration::from_secs(5)) => panic!("expect Closed after session task dropped"),
+    }
 }
 
 #[asyncs::test]

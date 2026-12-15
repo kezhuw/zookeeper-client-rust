@@ -19,7 +19,7 @@ use thiserror::Error;
 use tracing::instrument;
 
 pub use self::watcher::{OneshotWatcher, PersistentWatcher, StateWatcher};
-use super::session::{Depot, MarshalledRequest, Request, Session, SessionOperation, WatchReceiver};
+use super::session::{Depot, MarshalledRequest, Request, Session, SessionOperation, SessionTask, WatchReceiver};
 use crate::acl::{Acl, Acls, AuthUser};
 use crate::chroot::{Chroot, ChrootPath, OwnedChroot};
 use crate::endpoint::{self, IterableEndpoints};
@@ -594,10 +594,10 @@ impl Client {
         let receiver = self.send_request(OpCode::GetData, &request);
         Ok(async move {
             let (mut body, watcher) = receiver.await?;
-            let data_len = body.len() - Stat::record_len();
-            let mut stat_buf = &body[data_len..];
-            let stat = record::unmarshal(&mut stat_buf)?;
-            body.truncate(data_len);
+            let mut buf = body.as_slice();
+            let data_len = record::unmarshal_entity::<&[u8]>(&"node data", &mut buf)?.len();
+            let stat = record::unmarshal_entity(&"node stat", &mut buf)?;
+            body.truncate(data_len + 4);
             drop(body.drain(..4));
             Ok((body, stat, watcher))
         })
@@ -1669,7 +1669,9 @@ pub struct Connector {
     server_version: Version,
     session_timeout: Duration,
     connection_timeout: Duration,
+    max_response_size: usize,
     max_request_size: usize,
+    max_reconnect_backoff: Duration,
 }
 
 impl Connector {
@@ -1687,7 +1689,9 @@ impl Connector {
             server_version: Version(u32::MAX, u32::MAX, u32::MAX),
             session_timeout: Duration::ZERO,
             connection_timeout: Duration::ZERO,
+            max_response_size: usize::MAX,
             max_request_size: usize::MAX,
+            max_reconnect_backoff: IterableEndpoints::DEFAULT_MAX_BACKOFF,
         }
     }
 
@@ -1707,6 +1711,17 @@ impl Connector {
         self
     }
 
+    /// Drops the connection on a response larger than `size` bytes, before buffering its body.
+    ///
+    /// This bounds the memory a broken server can make the client allocate. Such a response is
+    /// lost: requests in flight fail with [Error::ConnectionLoss] and the client reconnects, so a
+    /// request whose reply is over the cap fails on every try. The Java client does the same with its
+    /// `jute.maxbuffer` (`1048575` by default). Defaults to unlimited.
+    pub fn with_max_response_size(mut self, size: usize) -> Self {
+        self.max_response_size = size;
+        self
+    }
+
     /// Fails requests larger than `size` bytes with [Error::BadArguments] without sending them.
     ///
     /// A server closes the connection on a request larger than its `jute.maxbuffer`, which fails
@@ -1714,6 +1729,16 @@ impl Connector {
     /// unlimited.
     pub fn with_max_request_size(mut self, size: usize) -> Self {
         self.max_request_size = size;
+        self
+    }
+
+    /// Caps the backoff between rounds of tries over all servers while reconnecting.
+    ///
+    /// The backoff doubles each round up to this cap, and never past the session deadline. A
+    /// lower cap finds a server that comes back sooner, at the cost of more connect attempts.
+    /// [Duration::MAX] leaves the doubling uncapped. Defaults to 1s, close to the Java client.
+    pub fn with_max_reconnect_backoff(mut self, backoff: Duration) -> Self {
+        self.max_reconnect_backoff = backoff;
         self
     }
 
@@ -1791,7 +1816,8 @@ impl Connector {
             .with_readonly(self.readonly)
             .with_detached(self.detached)
             .with_session_timeout(self.session_timeout)
-            .with_connection_timeout(self.connection_timeout);
+            .with_connection_timeout(self.connection_timeout)
+            .with_max_response_size(self.max_response_size);
         #[cfg(feature = "tls")]
         let builder = builder.with_tls(self.tls);
         #[cfg(any(feature = "sasl-digest-md5", feature = "sasl-gssapi"))]
@@ -1800,6 +1826,7 @@ impl Connector {
         let sender = Arc::new(sender);
         let mut session = builder.build(Arc::downgrade(&sender))?;
         let mut endpoints = IterableEndpoints::from(endpoints.as_slice());
+        endpoints.set_max_backoff(self.max_reconnect_backoff);
         endpoints.reset();
         if !self.fail_eagerly {
             endpoints.cycle();
@@ -1812,9 +1839,8 @@ impl Connector {
         let mut state_watcher = StateWatcher::new(session.subscribe_state());
         // Consume all state changes so far.
         state_watcher.state();
-        asyncs::spawn(async move {
-            session.serve(endpoints, conn, buf, depot, receiver).await;
-        });
+        let task = SessionTask::new(session, depot, receiver);
+        asyncs::spawn(task.serve(endpoints, conn, buf));
         let client = Client::new(
             chroot.to_owned(),
             self.server_version,
@@ -2299,6 +2325,7 @@ mod tests {
     use assertor::*;
 
     use super::*;
+    use crate::record::SerializableRecord;
 
     #[test]
     fn test_create_options_validate() {
@@ -2336,6 +2363,47 @@ mod tests {
             .with_ancestor_options(CreateMode::PersistentSequential.with_acls(Acls::anyone_all()))
             .unwrap_err())
         .is_equal_to(Error::BadArguments(&"directory node must not be sequential"));
+    }
+
+    async fn get_data_with_reply(body: Vec<u8>) -> Result<(Vec<u8>, Stat)> {
+        let (sender, mut requests) = mpsc::unbounded();
+        let (_state_sender, state_receiver) = asyncs::sync::watch::channel(SessionState::SyncConnected);
+        let client = Client::new(
+            OwnedChroot::default(),
+            Version(3, 9, 0),
+            SessionInfo::new(SessionId(1), Vec::new()),
+            Duration::from_secs(10),
+            usize::MAX,
+            Arc::new(sender),
+            StateWatcher::new(state_receiver),
+        );
+        let reply = client.get_data("/a");
+        let Some(Request::Session(operation)) = futures::StreamExt::next(&mut requests).await else {
+            panic!("expect get_data request")
+        };
+        operation.responser.send(Ok((body, WatchReceiver::None)));
+        reply.await
+    }
+
+    #[asyncs::test]
+    async fn get_data_malformed_reply() {
+        let mut stat = Vec::new();
+        Stat::new_invalid().serialize(&mut stat);
+        let insufficient = |entity| Error::UnmarshalError { entity, reason: &"insufficient buf" };
+
+        let body = [&[0, 0, 0, 3, b'a', b'b', b'c'][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await).is_equal_to(Ok((b"abc".to_vec(), Stat::new_invalid())));
+        let body = [&[0xff, 0xff, 0xff, 0xff][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await).is_equal_to(Ok((vec![], Stat::new_invalid())));
+
+        // Body shorter than stat.
+        assert_that!(get_data_with_reply(vec![]).await.unwrap_err()).is_equal_to(insufficient("node data"));
+        assert_that!(get_data_with_reply(vec![0; 10]).await.unwrap_err()).is_equal_to(insufficient("node stat"));
+
+        // Data length does not match body.
+        assert_that!(get_data_with_reply(vec![0; 70]).await.unwrap_err()).is_equal_to(insufficient("node stat"));
+        let body = [&[0, 0, 0, 100, b'a', b'b', b'c'][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await.unwrap_err()).is_equal_to(insufficient("node data"));
     }
 
     #[test_log::test(asyncs::test)]

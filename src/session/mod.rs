@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use asyncs::{select, sync};
-use futures::channel::mpsc;
+use futures::channel::mpsc::{self, TryRecvError};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{AsyncWriteExt, StreamExt};
@@ -60,6 +60,7 @@ pub struct Builder {
     session: Option<SessionInfo>,
     session_timeout: Duration,
     connection_timeout: Duration,
+    max_response_size: Option<usize>,
 }
 
 impl Builder {
@@ -95,6 +96,10 @@ impl Builder {
 
     pub fn with_connection_timeout(self, connection_timeout: Duration) -> Self {
         Self { connection_timeout, ..self }
+    }
+
+    pub fn with_max_response_size(self, max_response_size: usize) -> Self {
+        Self { max_response_size: Some(max_response_size), ..self }
     }
 
     pub fn build(self, requester: Weak<mpsc::UnboundedSender<Request>>) -> Result<Session, Error> {
@@ -134,6 +139,7 @@ impl Builder {
             detached: self.detached,
 
             configured_connection_timeout: self.connection_timeout,
+            max_response_size: self.max_response_size.unwrap_or(usize::MAX),
 
             last_zxid: session.last_zxid,
             last_recv: now,
@@ -171,6 +177,7 @@ pub struct Session {
     connector: Connector,
 
     configured_connection_timeout: Duration,
+    max_response_size: usize,
 
     last_zxid: i64,
     last_recv: Instant,
@@ -204,6 +211,47 @@ pub struct Session {
     background_jobs: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
+/// Owns what the session task serves. Its drop fails all pending requests with the terminal state,
+/// after closing the session first if the task did not finish, e.g. its runtime shut down or it
+/// panicked.
+pub struct SessionTask {
+    session: Session,
+    depot: Depot,
+    requester: mpsc::UnboundedReceiver<Request>,
+}
+
+impl SessionTask {
+    pub fn new(session: Session, depot: Depot, requester: mpsc::UnboundedReceiver<Request>) -> Self {
+        Self { session, depot, requester }
+    }
+
+    pub async fn serve(mut self, endpoints: IterableEndpoints, conn: Connection, buf: Vec<u8>) {
+        self.session.serve(endpoints, conn, buf, &mut self.depot, &mut self.requester).await;
+    }
+}
+
+impl Drop for SessionTask {
+    fn drop(&mut self) {
+        if !self.session.session_state.is_terminated() {
+            warn!("session task dropped before session {} terminated", self.session.session.id);
+            self.session.change_state(SessionState::Closed);
+        }
+        let err = self.session.state_error();
+        self.requester.close();
+        loop {
+            match self.requester.try_recv() {
+                Ok(request) => {
+                    request.into_responser().send(Err(err.clone()));
+                },
+                // A sender is in the middle of pushing its request.
+                Err(TryRecvError::Empty) => std::thread::yield_now(),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+        self.depot.terminate(err);
+    }
+}
+
 impl Session {
     pub fn builder() -> Builder {
         Builder::default()
@@ -212,14 +260,6 @@ impl Session {
     fn is_readonly_allowed(&self) -> bool {
         // Session downgrade is not allowed as partitioned session will expired finally by quorum.
         self.readonly && self.session.readonly
-    }
-
-    async fn close_requester(mut requester: mpsc::UnboundedReceiver<Request>, err: &Error) {
-        requester.close();
-        while let Some(request) = requester.next().await {
-            let responser = request.into_responser();
-            responser.send(Err(err.clone()));
-        }
     }
 
     pub fn subscribe_state(&self) -> sync::watch::Receiver<SessionState> {
@@ -232,14 +272,14 @@ impl Session {
         mut endpoints: IterableEndpoints,
         conn: Connection,
         mut buf: Vec<u8>,
-        mut depot: Depot,
-        mut requester: mpsc::UnboundedReceiver<Request>,
+        depot: &mut Depot,
+        requester: &mut mpsc::UnboundedReceiver<Request>,
     ) {
         endpoints.cycle();
         endpoints.reset();
-        self.serve_once(conn, &mut endpoints, &mut buf, &mut depot, &mut requester).await;
+        self.serve_once(conn, &mut endpoints, &mut buf, depot, requester).await;
         while !self.session_state.is_terminated() {
-            let conn = match self.start(&mut endpoints, &mut buf, &mut depot).await {
+            let conn = match self.start(&mut endpoints, &mut buf, depot).await {
                 Err(err) => {
                     warn!("fail to connect to cluster {:?} due to {}", endpoints.endpoints(), err);
                     self.resolve_start_error(&err);
@@ -248,11 +288,8 @@ impl Session {
                 Ok(conn) => conn,
             };
             endpoints.reset();
-            self.serve_once(conn, &mut endpoints, &mut buf, &mut depot, &mut requester).await;
+            self.serve_once(conn, &mut endpoints, &mut buf, depot, requester).await;
         }
-        let err = self.state_error();
-        Self::close_requester(requester, &err).await;
-        depot.terminate(err);
     }
 
     fn state_error(&self) -> Error {
@@ -487,16 +524,30 @@ impl Session {
         Ok(())
     }
 
+    /// Reads the next response, but fails on a length prefix over the max response size, so the
+    /// body of an oversized response is never buffered.
+    fn try_read_response<'a>(&self, buf: &mut &'a [u8]) -> Result<Option<&'a [u8]>, Error> {
+        if let &[a, b, c, d, ..] = *buf {
+            let len = i32::from_be_bytes([a, b, c, d]);
+            if usize::try_from(len).is_ok_and(|len| len > self.max_response_size) {
+                let message = format!("response of {len} bytes exceeds max response size {}", self.max_response_size);
+                warn!("{message}");
+                return Err(Error::with_message(message));
+            }
+        }
+        Ok(record::try_deserialize::<&[u8]>(buf)?)
+    }
+
     fn handle_recv_buf(&mut self, recved: &mut Vec<u8>, depot: &mut Depot) -> Result<(), Error> {
         let mut reading = recved.as_slice();
         if self.session_state == SessionState::Disconnected {
-            if let Some(body) = record::try_deserialize::<&[u8]>(&mut reading)? {
+            if let Some(body) = self.try_read_response(&mut reading)? {
                 self.handle_connect_response(body)?;
             } else {
                 return Ok(());
             }
         }
-        while let Some(mut body) = record::try_deserialize::<&[u8]>(&mut reading)? {
+        while let Some(mut body) = self.try_read_response(&mut reading)? {
             let header: ReplyHeader = record::unmarshal(&mut body)?;
             self.handle_reply(header, body, depot)?;
         }
@@ -728,5 +779,23 @@ impl Session {
             };
         }
         Err(last_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_max_response_size() {
+        let mut depot = Depot::new();
+        let mut session = Session::builder().with_max_response_size(1024).build(Weak::new()).unwrap();
+        // Only the length prefix is in, so an oversized response fails before its body is buffered.
+        session.handle_recv_buf(&mut 1024i32.to_be_bytes().to_vec(), &mut depot).unwrap();
+        let err = session.handle_recv_buf(&mut 1025i32.to_be_bytes().to_vec(), &mut depot).unwrap_err();
+        assert_eq!(err, Error::with_message("response of 1025 bytes exceeds max response size 1024"));
+
+        let mut session = Session::builder().build(Weak::new()).unwrap();
+        session.handle_recv_buf(&mut i32::MAX.to_be_bytes().to_vec(), &mut depot).unwrap();
     }
 }
