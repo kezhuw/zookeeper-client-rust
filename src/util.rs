@@ -1,3 +1,8 @@
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hash};
+
+use hashbrown::HashMap;
+
 use crate::chroot::Chroot;
 use crate::error::Error;
 
@@ -86,6 +91,46 @@ pub fn drain_root_path(server_path: &mut String, root: &str) -> Result<(), Error
 pub fn into_client_path(mut server_path: String, root: &str) -> Result<String, Error> {
     drain_root_path(&mut server_path, root)?;
     Ok(server_path)
+}
+
+/// Capacity above which [ShrinkSparse] gives memory back.
+pub const SPARSE_MIN_CAPACITY: usize = 1024;
+
+/// Gives back capacity left over from a spike.
+///
+/// A collection shrinks to twice its length once its capacity is above [SPARSE_MIN_CAPACITY] and
+/// less than a quarter of it is used. The gap between the two bounds keeps a collection that
+/// grows and drains around a steady size from reallocating over and over.
+pub trait ShrinkSparse {
+    fn shrink_sparse(&mut self);
+}
+
+fn sparse_capacity(len: usize, capacity: usize) -> Option<usize> {
+    (capacity > SPARSE_MIN_CAPACITY && len < capacity / 4).then_some(2 * len)
+}
+
+impl<T> ShrinkSparse for Vec<T> {
+    fn shrink_sparse(&mut self) {
+        if let Some(capacity) = sparse_capacity(self.len(), self.capacity()) {
+            self.shrink_to(capacity);
+        }
+    }
+}
+
+impl<T> ShrinkSparse for VecDeque<T> {
+    fn shrink_sparse(&mut self) {
+        if let Some(capacity) = sparse_capacity(self.len(), self.capacity()) {
+            self.shrink_to(capacity);
+        }
+    }
+}
+
+impl<K: Eq + Hash, V, S: BuildHasher> ShrinkSparse for HashMap<K, V, S> {
+    fn shrink_sparse(&mut self) {
+        if let Some(capacity) = sparse_capacity(self.len(), self.capacity()) {
+            self.shrink_to(capacity);
+        }
+    }
 }
 
 #[cfg(test)]
