@@ -147,12 +147,13 @@ impl WatchSender {
 }
 
 struct Watch {
-    watchers: Vec<Watcher>,
+    // Keyed by id so that removing one of many watchers on a path is O(1).
+    watchers: HashMap<WatcherId, Watcher>,
 }
 
 impl Watch {
     fn new() -> Self {
-        Watch { watchers: Vec::with_capacity(5) }
+        Watch { watchers: HashMap::new() }
     }
 
     fn is_empty(&self) -> bool {
@@ -163,42 +164,40 @@ impl Watch {
         self.watchers.capacity() <= 0x10
     }
 
-    fn iter(&self) -> std::slice::Iter<'_, Watcher> {
-        self.watchers.iter()
+    fn iter(&self) -> hashbrown::hash_map::Values<'_, WatcherId, Watcher> {
+        self.watchers.values()
     }
 
     fn has_mode(&self, mode: WatchMode) -> bool {
-        self.watchers.iter().any(|watch| watch.kind.into_remove_mode() == mode)
+        self.watchers.values().any(|watch| watch.kind.into_remove_mode() == mode)
     }
 
     fn remove_watcher(&mut self, id: WatcherId) -> Option<Watcher> {
-        if let Some(i) = self.watchers.iter().position(|watch| watch.id == id) {
-            Some(self.watchers.swap_remove(i))
-        } else {
-            None
-        }
+        self.watchers.remove(&id)
     }
 
     fn send(&mut self, event: &WatcherEvent, watching_paths: &mut HashMap<WatcherId, &'static str>) {
-        for i in (0..self.watchers.len()).rev() {
-            let watcher = &self.watchers[i];
+        let fired = self.watchers.extract_if(|_, watcher| {
             if !watcher.interest(event) {
-                continue;
+                return false;
             }
             match &watcher.sender {
-                WatchSender::Oneshot(_) => {
-                    let watcher = self.watchers.swap_remove(i);
-                    watching_paths.remove(&watcher.id);
-                    let sender = watcher.sender.into_oneshot();
-                    sender.send(event.to_value()).ignore();
+                WatchSender::Oneshot(_) => true,
+                WatchSender::Persistent(sender) => {
+                    sender.unbounded_send(event.to_value()).ignore();
+                    false
                 },
-                WatchSender::Persistent(sender) => sender.unbounded_send(event.to_value()).ignore(),
             }
+        });
+        for (id, watcher) in fired {
+            watching_paths.remove(&id);
+            let sender = watcher.sender.into_oneshot();
+            sender.send(event.to_value()).ignore();
         }
     }
 
     fn add(&mut self, watcher: Watcher) {
-        self.watchers.push(watcher);
+        self.watchers.insert(watcher.id, watcher);
     }
 }
 
@@ -491,6 +490,7 @@ impl WatcherKind {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Weak};
+    use std::time::{Duration, Instant};
 
     use futures::channel::mpsc;
     use futures::FutureExt;
@@ -521,6 +521,93 @@ mod tests {
             wm.cached_paths.len(),
             CACHED_PATHS_MAX,
         );
+    }
+
+    fn remove_dropped_watchers(
+        manager: &mut WatchManager,
+        requests: &mut mpsc::UnboundedReceiver<Request>,
+        depot: &mut Depot,
+    ) {
+        while let Some(Some(Request::RemoveWatcher { id })) = requests.next().now_or_never() {
+            manager.remove_watcher(id, depot);
+        }
+    }
+
+    #[test_case(OpCode::GetData, WatchMode::Data; "oneshot")]
+    #[test_case(OpCode::AddWatch, WatchMode::PersistentRecursive; "persistent")]
+    fn test_remove_many_watchers_on_same_path(op_code: OpCode, mode: WatchMode) {
+        let (sender, mut requests) = mpsc::unbounded();
+        let sender = Arc::new(sender);
+        let mut manager = WatchManager::new(Arc::downgrade(&sender));
+        let mut depot = Depot::new();
+        let mut receivers: Vec<_> =
+            (0..100_000).map(|_| manager.create_watcher("/a", mode, op_code, ErrorCode::Ok)).collect();
+        receivers.reverse();
+        drop(receivers);
+
+        let start = Instant::now();
+        remove_dropped_watchers(&mut manager, &mut requests, &mut depot);
+        let elapsed = start.elapsed();
+
+        assert!(manager.watches.is_empty());
+        assert_eq!(depot.writing_codes(), vec![OpCode::RemoveWatches]);
+        // Linear search per removal takes tens of seconds here.
+        assert!(elapsed < Duration::from_secs(2), "removal took {elapsed:?}");
+    }
+
+    #[test]
+    fn test_remaining_watchers_fire_after_removal_on_same_path() {
+        let (sender, mut requests) = mpsc::unbounded();
+        let sender = Arc::new(sender);
+        let mut manager = WatchManager::new(Arc::downgrade(&sender));
+        let mut depot = Depot::new();
+        let watches = [
+            (OpCode::GetData, ErrorCode::Ok, WatchMode::Data),
+            (OpCode::Exists, ErrorCode::NoNode, WatchMode::Data),
+            (OpCode::GetChildren, ErrorCode::Ok, WatchMode::Child),
+            (OpCode::AddWatch, ErrorCode::Ok, WatchMode::PersistentNode),
+            (OpCode::AddWatch, ErrorCode::Ok, WatchMode::PersistentRecursive),
+        ];
+        let mut oneshots = vec![];
+        let mut persistents = vec![];
+        let mut dropped = vec![];
+        for i in 0..10 {
+            for (op_code, rc, mode) in watches {
+                let receiver = manager.create_watcher("/a", mode, op_code, rc);
+                match receiver {
+                    _ if i % 2 == 1 => dropped.push(receiver),
+                    WatchReceiver::Oneshot(receiver) => oneshots.push(receiver),
+                    WatchReceiver::Persistent(receiver) => persistents.push(receiver),
+                    WatchReceiver::None => unreachable!(),
+                }
+            }
+        }
+        dropped.reverse();
+        drop(dropped);
+        remove_dropped_watchers(&mut manager, &mut requests, &mut depot);
+        assert_eq!(depot.writing_codes(), vec![]);
+
+        let deleted = WatchedEvent::new(EventType::NodeDeleted, "/a").with_zxid(1);
+        manager.dispatch_server_event(deleted.to_ref(), &mut depot);
+        let changed = WatchedEvent::new(EventType::NodeDataChanged, "/a").with_zxid(2);
+        manager.dispatch_server_event(changed.to_ref(), &mut depot);
+        assert_eq!(depot.writing_codes(), vec![]);
+
+        assert_eq!(oneshots.len(), 15);
+        for receiver in oneshots {
+            assert_eq!(receiver.recv().now_or_never(), Some(deleted.clone()));
+        }
+        assert_eq!(persistents.len(), 10);
+        for receiver in persistents.iter_mut() {
+            assert_eq!(receiver.recv().now_or_never(), Some(deleted.clone()));
+            assert_eq!(receiver.recv().now_or_never(), Some(changed.clone()));
+            assert_eq!(receiver.recv().now_or_never(), None);
+        }
+
+        drop(persistents);
+        remove_dropped_watchers(&mut manager, &mut requests, &mut depot);
+        assert!(manager.watches.is_empty());
+        assert_eq!(depot.writing_codes(), vec![OpCode::RemoveWatches]);
     }
 
     #[test_case(&[(OpCode::GetData, WatchMode::Data)], OpCode::SetWatches; "data")]
