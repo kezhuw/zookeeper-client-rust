@@ -2435,6 +2435,64 @@ async fn test_tls() {
     assert_eq!(client2.get_data("/a").await.unwrap_err(), zk::Error::NoAuth);
 }
 
+#[cfg(feature = "tls")]
+#[derive(Clone, Default)]
+struct WarnLogs(Arc<Mutex<Vec<String>>>);
+
+#[cfg(feature = "tls")]
+impl tracing::Subscriber for WarnLogs {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visitor<'a>(&'a mut String);
+        impl tracing::field::Visit for Visitor<'_> {
+            fn record_debug(&mut self, _field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, "{value:?}").unwrap();
+            }
+        }
+        let mut message = String::new();
+        event.record(&mut Visitor(&mut message));
+        self.0.lock().unwrap().push(message);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[cfg(feature = "tls")]
+#[asyncs::test]
+#[test_log::test]
+async fn test_tls_untrusted_server() {
+    use tracing::instrument::WithSubscriber;
+
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Tls)).await;
+    let (_, untrusted_ca) = generate_ca_cert();
+    let options = zk::TlsOptions::default().with_pem_ca(&untrusted_ca.pem()).unwrap();
+    let logs = WarnLogs::default();
+    let err = cluster
+        .custom_client(None, |connector| connector.with_tls(options).with_fail_eagerly())
+        .with_subscriber(logs.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err, zk::Error::NoHosts);
+    let logs = logs.0.lock().unwrap();
+    assert!(
+        logs.iter().any(|log| log.contains("invalid peer certificate")),
+        "no warning about untrusted server: {logs:?}"
+    );
+}
+
 trait StateWaiter {
     async fn wait(&mut self, expected: zk::SessionState, timeout: Option<Duration>);
 }
