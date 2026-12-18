@@ -270,7 +270,7 @@ impl Session {
         endpoints.reset();
         self.serve_once(conn, &mut endpoints, &mut buf, depot, requester).await;
         while !self.session_state.is_terminated() {
-            let conn = match self.start(&mut endpoints, &mut buf, depot).await {
+            let conn = match self.start(&mut endpoints, &mut buf, depot, requester).await {
                 Err(err) => {
                     warn!("fail to connect to cluster {:?} due to {}", endpoints.endpoints(), err);
                     self.resolve_start_error(&err);
@@ -737,11 +737,30 @@ impl Session {
         }
     }
 
+    /// Fails requests queued while disconnected after a failed connection attempt, as the Java
+    /// client does, so callers need not wait for reconnection or session expiration. Authes are
+    /// kept to send after session reestablishment, see `Client::auth`.
+    fn fail_queued_requests(&mut self, requester: &mut mpsc::UnboundedReceiver<Request>, depot: &mut Depot) {
+        while let Ok(request) = requester.try_recv() {
+            match request {
+                Request::Session(operation) if operation.request.get_code() == OpCode::Auth => {
+                    depot.push_pending_auth(operation);
+                },
+                Request::Session(operation) => {
+                    operation.responser.send(Err(Error::ConnectionLoss));
+                },
+                Request::RemoveWatcher { id } => self.watch_manager.remove_watcher(id, depot),
+                Request::BackgroundJob { job } => self.background_jobs.push(job),
+            }
+        }
+    }
+
     pub async fn start(
         &mut self,
         endpoints: &mut IterableEndpoints,
         buf: &mut Vec<u8>,
         depot: &mut Depot,
+        requester: &mut mpsc::UnboundedReceiver<Request>,
     ) -> Result<Connection, Error> {
         endpoints.start();
         let session_timeout = if self.session.id.0 == 0 { self.session_timeout } else { self.session_expired_timeout };
@@ -760,6 +779,7 @@ impl Session {
             if deadline.elapsed() {
                 return Err(Error::Timeout);
             }
+            self.fail_queued_requests(requester, depot);
             match self.start_once(endpoints, &mut deadline, buf, depot).await {
                 Err(err) => {
                     last_error = err;
