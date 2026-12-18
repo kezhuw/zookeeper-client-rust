@@ -7,7 +7,8 @@ mod watch;
 mod xid;
 
 use std::pin::pin;
-use std::sync::Weak;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
@@ -117,6 +118,8 @@ impl Builder {
         };
         if self.session_timeout < Duration::ZERO {
             return Err(Error::BadArguments(&"session timeout must not be negative"));
+        } else if self.session_timeout.as_millis() > i32::MAX as u128 {
+            return Err(Error::BadArguments(&"session timeout must not exceed i32::MAX milliseconds"));
         } else if self.connection_timeout < Duration::ZERO {
             return Err(Error::BadArguments(&"connection timeout must not be negative"));
         }
@@ -128,6 +131,7 @@ impl Builder {
         #[cfg(not(feature = "tls"))]
         let connector = Connector::new();
         let (state_sender, _state_receiver) = sync::watch::channel(SessionState::Disconnected);
+        let timeout = if self.session_timeout.is_zero() { DEFAULT_SESSION_TIMEOUT } else { self.session_timeout };
         let now = Instant::now();
         let watch_manager = WatchManager::new(requester);
         let mut session = Session {
@@ -152,6 +156,8 @@ impl Builder {
 
             session,
             session_timeout: self.session_timeout,
+            requested_session_timeout: timeout,
+            shared_session_timeout: Default::default(),
             session_state: SessionState::Disconnected,
 
             authes: self.authes,
@@ -159,7 +165,6 @@ impl Builder {
             watch_manager,
             background_jobs: FuturesUnordered::new(),
         };
-        let timeout = if self.session_timeout.is_zero() { DEFAULT_SESSION_TIMEOUT } else { self.session_timeout };
         session.reset_timeout(timeout);
         Ok(session)
     }
@@ -185,6 +190,10 @@ pub struct Session {
     pub session: SessionInfo,
     session_state: SessionState,
     pub session_timeout: Duration,
+    /// Sent in every connect request, so a server clamping it does not affect later connections.
+    requested_session_timeout: Duration,
+    /// [Self::session_timeout] in milliseconds for clients to read.
+    pub shared_session_timeout: Arc<AtomicU32>,
 
     #[cfg(any(feature = "sasl-digest-md5", feature = "sasl-gssapi"))]
     sasl_options: Option<SaslOptions>,
@@ -478,6 +487,7 @@ impl Session {
         self.connector.set_timeout(8 * tick);
         self.session_timeout = session_timeout.max(self.connector.timeout());
         self.session_expired_timeout = self.session_timeout * 7 / 5;
+        self.shared_session_timeout.store(self.session_timeout.as_millis() as u32, Ordering::Relaxed);
     }
 
     fn complete_connect(&mut self) {
@@ -489,7 +499,7 @@ impl Session {
         let response = record::unmarshal::<ConnectResponse>(&mut body)?;
         debug!("received connect response: {response:?}");
         let session_id = SessionId(response.session_id);
-        if session_id.0 == 0 {
+        if session_id.0 == 0 || response.session_timeout <= 0 {
             return Err(Error::SessionExpired);
         } else if !self.is_readonly_allowed() && response.readonly {
             return Err(Error::UnexpectedError(format!(
@@ -663,7 +673,7 @@ impl Session {
         let request = ConnectRequest {
             protocol_version: 0,
             last_zxid_seen: self.last_zxid,
-            timeout: self.session_timeout.as_millis() as i32,
+            timeout: self.requested_session_timeout.as_millis() as i32,
             session_id: if self.session.readonly { 0 } else { self.session.id.0 },
             password: self.session.password.as_slice(),
             readonly: self.is_readonly_allowed(),

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -215,7 +216,7 @@ impl CreateSequence {
 struct SessionShared {
     version: Version,
     session: SessionInfo,
-    session_timeout: Duration,
+    session_timeout: Arc<AtomicU32>,
     max_request_size: usize,
     requester: Arc<mpsc::UnboundedSender<Request>>,
     state_watcher: StateWatcher,
@@ -269,7 +270,7 @@ impl Client {
         chroot: OwnedChroot,
         version: Version,
         session: SessionInfo,
-        timeout: Duration,
+        timeout: Arc<AtomicU32>,
         max_request_size: usize,
         requester: Arc<mpsc::UnboundedSender<Request>>,
         state_watcher: StateWatcher,
@@ -319,9 +320,9 @@ impl Client {
         self.shared.session.clone()
     }
 
-    /// Negotiated session timeout.
+    /// Session timeout negotiated in latest connection.
     pub fn session_timeout(&self) -> Duration {
-        self.shared.session_timeout
+        Duration::from_millis(self.shared.session_timeout.load(Ordering::Relaxed).into())
     }
 
     /// Latest session state.
@@ -1696,7 +1697,7 @@ impl Connector {
 
     /// Specifies target session timeout to negotiate with ZooKeeper server.
     ///
-    /// Defaults to 6s.
+    /// Defaults to 6s. It must not exceed `i32::MAX` milliseconds.
     pub fn with_session_timeout(mut self, timeout: Duration) -> Self {
         self.session_timeout = timeout;
         self
@@ -1834,7 +1835,7 @@ impl Connector {
         let mut depot = Depot::new();
         let conn = session.start(&mut endpoints, &mut buf, &mut depot).await?;
         let session_info = session.session.clone();
-        let session_timeout = session.session_timeout;
+        let session_timeout = session.shared_session_timeout.clone();
         let mut state_watcher = StateWatcher::new(session.subscribe_state());
         // Consume all state changes so far.
         state_watcher.state();
