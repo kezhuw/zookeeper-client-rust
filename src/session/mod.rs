@@ -56,6 +56,7 @@ pub struct Builder {
     authes: Vec<MarshalledRequest>,
     readonly: bool,
     detached: bool,
+    client_expiry: bool,
     session: Option<SessionInfo>,
     session_timeout: Duration,
     connection_timeout: Duration,
@@ -83,6 +84,10 @@ impl Builder {
 
     pub fn with_detached(self, detached: bool) -> Self {
         Self { detached, ..self }
+    }
+
+    pub fn with_client_expiry(self, client_expiry: bool) -> Self {
+        Self { client_expiry, ..self }
     }
 
     pub fn with_session(self, session: Option<SessionInfo>) -> Self {
@@ -129,10 +134,12 @@ impl Builder {
         let connector = Connector::new();
         let (state_sender, _state_receiver) = sync::watch::channel(SessionState::Disconnected);
         let now = Instant::now();
-        let watch_manager = WatchManager::new(requester);
+        let watch_manager = WatchManager::new(requester.clone());
         let mut session = Session {
             readonly: self.readonly,
             detached: self.detached,
+            client_expiry: self.client_expiry,
+            requester,
 
             configured_connection_timeout: self.connection_timeout,
             max_response_size: self.max_response_size.unwrap_or(usize::MAX),
@@ -168,6 +175,9 @@ impl Builder {
 pub struct Session {
     readonly: bool,
     detached: bool,
+    client_expiry: bool,
+    /// Dangles once all clients are dropped.
+    requester: Weak<mpsc::UnboundedSender<Request>>,
 
     connector: Connector,
 
@@ -701,7 +711,14 @@ impl Session {
         buf: &mut Vec<u8>,
         depot: &mut Depot,
     ) -> Result<Connection, Error> {
-        let Some(endpoint) = endpoints.next(deadline.timeout()).await else {
+        let max_delay = match deadline.timeout() {
+            // No client side expiry, so stop once all clients are dropped, and cap the doubling backoff
+            // below session timeout to reconnect before servers expire the session.
+            Duration::MAX if self.requester.strong_count() == 0 => return Err(Error::ClientClosed),
+            Duration::MAX => self.connector.timeout(),
+            timeout => timeout,
+        };
+        let Some(endpoint) = endpoints.next(max_delay).await else {
             return Err(Error::NoHosts);
         };
         let mut conn = match self.connector.connect(endpoint, deadline).await {
@@ -751,7 +768,11 @@ impl Session {
             "attempts new connections to {:?}",
             endpoints.endpoints()
         );
-        let mut deadline = Deadline::until(self.last_recv + session_timeout);
+        let mut deadline = if self.session.id.0 != 0 && !self.client_expiry {
+            Deadline::never()
+        } else {
+            Deadline::until(self.last_recv + session_timeout)
+        };
         let mut last_error = match self.start_once(endpoints, &mut deadline, buf, depot).await {
             Err(err) => err,
             Ok(conn) => return Ok(conn),
