@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::mem::ManuallyDrop;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use compact_str::CompactString;
 use const_format::formatcp;
 use derive_where::derive_where;
 use either::{Either, Left, Right};
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::future::BoxFuture;
 use ignore_result::Ignore;
 use thiserror::Error;
@@ -1830,6 +1831,19 @@ impl Connector {
         if !self.fail_eagerly {
             endpoints.cycle();
         }
+        // Spawn before the handshake so that a missing async runtime fails here instead of after
+        // the server has created a session. `asyncs::spawn` has no fallible variant, it panics.
+        let (serve_sender, serve_receiver) = oneshot::channel::<(SessionTask, _, _, _)>();
+        let spawned = panic::catch_unwind(AssertUnwindSafe(|| {
+            asyncs::spawn(async move {
+                if let Ok((task, endpoints, conn, buf)) = serve_receiver.await {
+                    task.serve(endpoints, conn, buf).await;
+                }
+            })
+        }));
+        if spawned.is_err() {
+            return Err(Error::with_message("no async runtime to spawn session task"));
+        }
         let mut buf = Vec::with_capacity(4096);
         let mut depot = Depot::new();
         let conn = session.start(&mut endpoints, &mut buf, &mut depot).await?;
@@ -1839,7 +1853,7 @@ impl Connector {
         // Consume all state changes so far.
         state_watcher.state();
         let task = SessionTask::new(session, depot, receiver);
-        asyncs::spawn(task.serve(endpoints, conn, buf));
+        serve_sender.send((task, endpoints, conn, buf)).ignore();
         let client = Client::new(
             chroot.to_owned(),
             self.server_version,
@@ -1868,10 +1882,15 @@ impl Connector {
     /// `server1,tcp://server2,tcp+tls://server3`. This claims that `server1` and `server2` use
     /// plaintext protocol, while `server3` uses tls encrypted protocol.
     ///
+    /// The session task is spawned on the async runtime found when this is polled. See the crate
+    /// docs for why latency critical applications may want a dedicated runtime.
+    ///
     /// # Notable errors
     /// * [Error::NoHosts] if no host is available and [Self::with_fail_eagerly] is turned on
     /// * [Error::SessionExpired] if specified session expired
     /// * [Error::Timeout] if no session established within approximately [Self::with_session_timeout]
+    /// * [Error::Custom] if there is no async runtime to spawn the session task, before anything
+    ///   is sent
     pub async fn connect(self, cluster: &str) -> Result<Client> {
         self.connect_internally(false, cluster).await
     }

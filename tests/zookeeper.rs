@@ -1017,6 +1017,29 @@ async fn test_connection_loss_on_unresponsive_server() {
     assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to("a1".as_bytes().to_vec());
 }
 
+// Global spawners of these features are found from any thread.
+#[cfg(not(any(feature = "smol", feature = "async-global-executor")))]
+#[asyncs::test]
+#[test_log::test]
+async fn test_connect_without_runtime() {
+    fn connect_on_plain_thread(connect: impl Future<Output = Result<zk::Client, zk::Error>> + Send) -> String {
+        std::thread::scope(|s| s.spawn(|| futures::executor::block_on(connect)).join().unwrap())
+            .unwrap_err()
+            .to_string()
+    }
+    let err = "no async runtime to spawn session task".to_string();
+
+    let cluster = Cluster::new().await;
+    assert_that!(connect_on_plain_thread(cluster.custom_client(None, |connector| connector))).is_equal_to(&err);
+
+    // Nothing is sent to server, so no session is created.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    assert_that!(connect_on_plain_thread(zk::Client::connector().connect(&addr))).is_equal_to(&err);
+    assert_that!(listener.accept().unwrap_err().kind()).is_equal_to(std::io::ErrorKind::WouldBlock);
+}
+
 #[asyncs::test]
 #[test_log::test]
 async fn test_resend_watches_in_multiple_packets() {
