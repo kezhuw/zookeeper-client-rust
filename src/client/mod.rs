@@ -2372,7 +2372,7 @@ mod tests {
             OwnedChroot::default(),
             Version(3, 9, 0),
             SessionInfo::new(SessionId(1), Vec::new()),
-            Duration::from_secs(10),
+            Arc::new(AtomicU32::new(10)),
             usize::MAX,
             Arc::new(sender),
             StateWatcher::new(state_receiver),
