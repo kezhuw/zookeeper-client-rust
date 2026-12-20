@@ -1271,6 +1271,28 @@ async fn test_lock_curator_filter() {
     let _lock = client.lock(lock_prefix, b"", options).await.unwrap();
 }
 
+#[asyncs::test]
+#[test_log::test]
+async fn test_lock_multibyte_sibling() {
+    let cluster = Cluster::new().await;
+    let client = cluster.client(None).await;
+    for chroot in ["/curator", "/shared", "/custom"] {
+        client.mkdir(&format!("{chroot}/locks"), PERSISTENT_OPEN).await.unwrap();
+        // The last 10 bytes, the length of a lock sequence, start inside "é".
+        client.create(&format!("{chroot}/locks/n-é123456789"), b"", PERSISTENT_OPEN).await.unwrap();
+    }
+
+    let curator = || zk::LockPrefix::new_curator("/locks", "n-").unwrap();
+    test_lock_with_path(&cluster, "/curator", curator(), curator()).await;
+
+    let shared = || zk::LockPrefix::new_shared("/locks/n-").unwrap();
+    test_lock_with_path(&cluster, "/shared", shared(), shared()).await;
+
+    let lock1_prefix = zk::LockPrefix::new_custom("/locks/n-abc-".to_string(), "n-").unwrap();
+    let lock2_prefix = zk::LockPrefix::new_custom("/locks/n-def-".to_string(), "n-").unwrap();
+    test_lock_with_path(&cluster, "/custom", lock1_prefix, lock2_prefix).await;
+}
+
 /// Dropping the last client right after dropping a lock guard must still terminate the session
 /// promptly; lock node cleanup on drop must not delay shutdown.
 #[asyncs::test]

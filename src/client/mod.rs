@@ -1133,9 +1133,8 @@ impl Client {
         let (parent, tree, this) = util::split_path(lock);
         loop {
             let mut children = Self::retry_on_connection_loss(|| self.list_children(parent)).await?;
-            children.retain(|s| {
-                s.len() >= sequence_len && kind.filter(s) && s[s.len() - sequence_len..].parse::<i32>().is_ok()
-            });
+            // Retained names end with `sequence_len` ASCII bytes, so slicing them below is safe.
+            children.retain(|s| kind.filter(s, sequence_len));
             children.sort_unstable_by(|a, b| a[a.len() - sequence_len..].cmp(&b[b.len() - sequence_len..]));
             match children.binary_search_by(|a| a[a.len() - sequence_len..].cmp(&this[this.len() - sequence_len..])) {
                 Ok(0) => return Ok(()),
@@ -1326,12 +1325,15 @@ enum LockPrefixKind<'a> {
 }
 
 impl LockPrefixKind<'_> {
-    fn filter(&self, name: &str) -> bool {
-        match self {
+    fn filter(&self, name: &str, sequence_len: usize) -> bool {
+        let matched = match self {
             Self::Curator { lock_name } => name.contains(lock_name),
             Self::Custom { lock_name } => name.contains(lock_name),
             Self::Shared { prefix } => name.starts_with(prefix),
-        }
+        };
+        // Any sibling could have a multibyte char where the sequence would start.
+        let sequence = name.len().checked_sub(sequence_len).and_then(|i| name.get(i..));
+        matched && sequence.is_some_and(|sequence| sequence.parse::<i32>().is_ok())
     }
 
     fn is_unique(&self) -> bool {
@@ -2363,6 +2365,22 @@ mod tests {
             .with_ancestor_options(CreateMode::PersistentSequential.with_acls(Acls::anyone_all()))
             .unwrap_err())
         .is_equal_to(Error::BadArguments(&"directory node must not be sequential"));
+    }
+
+    #[test]
+    fn test_lock_prefix_kind_filter() {
+        let curator = LockPrefixKind::Curator { lock_name: "lock-" };
+        assert!(curator.filter("_c_2c6e3e1c-lock-0000000001", 10));
+        assert!(!curator.filter("_c_2c6e3e1c-latch-0000000001", 10));
+        // The last 10 bytes start inside "é".
+        assert!(!curator.filter("xlock-é123456789", 10));
+
+        for kind in [LockPrefixKind::Shared { prefix: "n-" }, LockPrefixKind::Custom { lock_name: "n-" }] {
+            assert!(kind.filter("n-0000000001", 10));
+            assert!(kind.filter("n-é0000000001", 10));
+            assert!(!kind.filter("n-é123456789", 10));
+            assert!(!kind.filter("n-1", 10));
+        }
     }
 
     async fn get_data_with_reply(body: Vec<u8>) -> Result<(Vec<u8>, Stat)> {
