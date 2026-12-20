@@ -4,6 +4,8 @@ use async_net::TcpStream;
 use futures_rustls::client::TlsStream;
 use futures_rustls::TlsConnector;
 use rustls::client::WebPkiServerVerifier;
+#[cfg(not(feature = "fips-only"))]
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use tracing::warn;
@@ -11,6 +13,18 @@ use tracing::warn;
 use super::{NoHostnameVerificationServerCertVerifier, TlsCerts, TlsClientOptions, TlsDynamicCerts, TlsInnerCerts};
 use crate::client::Result;
 use crate::error::Error;
+use crate::util;
+
+/// Picks the provider the deprecated `ClientConfig::builder()` picked: the process default if one
+/// is installed, otherwise aws-lc-rs, which this crate enables in rustls. Unlike the deprecated
+/// builder, it does not install aws-lc-rs as the process default.
+#[cfg(not(feature = "fips-only"))]
+fn default_provider() -> Arc<CryptoProvider> {
+    match CryptoProvider::get_default() {
+        Some(provider) => provider.clone(),
+        None => Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    }
+}
 
 struct TlsDynamicConnector {
     config: RwLock<(u64, Arc<ClientConfig>)>,
@@ -121,18 +135,17 @@ impl TlsClient {
     fn create_config(options: TlsClientOptions<TlsCerts>) -> Result<Arc<ClientConfig>> {
         let certs = options.certs;
         #[cfg(feature = "fips-only")]
-        let builder = ClientConfig::builder_with_provider(rustls::crypto::default_fips_provider().into())
-            .with_safe_default_protocol_versions()
-            .map_err(|err| Error::with_other("fail to set tls version for FIPS mode", err))?;
+        let provider = rustls::crypto::default_fips_provider().into();
         #[cfg(all(feature = "fips", not(feature = "fips-only")))]
-        let builder = match options.fips {
-            true => ClientConfig::builder_with_provider(rustls::crypto::default_fips_provider().into())
-                .with_safe_default_protocol_versions()
-                .map_err(|err| Error::with_other("fail to set tls version for FIPS mode", err))?,
-            false => ClientConfig::builder(),
+        let provider = match options.fips {
+            true => rustls::crypto::default_fips_provider().into(),
+            false => default_provider(),
         };
         #[cfg(not(feature = "fips"))]
-        let builder = ClientConfig::builder();
+        let provider = default_provider();
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| Error::with_other("fail to set tls protocol versions", err))?;
         let builder = match options.hostname_verification {
             true => {
                 let verifier = WebPkiServerVerifier::builder_with_provider(
@@ -149,7 +162,8 @@ impl TlsClient {
                     certs.ca.roots,
                     certs.ca.crls,
                     builder.crypto_provider(),
-                );
+                )
+                .map_err(|err| Error::with_other("fail to create tls server cert verifier", err))?;
                 builder.dangerous().with_custom_certificate_verifier(Arc::new(verifier))
             },
         };
@@ -163,8 +177,10 @@ impl TlsClient {
     }
 
     pub async fn connect(&self, host: &str, port: u16) -> std::io::Result<TlsStream<TcpStream>> {
-        let stream = TcpStream::connect((host, port)).await?;
-        let domain = ServerName::try_from(host).unwrap().to_owned();
+        let domain = ServerName::try_from(host)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
+            .to_owned();
+        let stream = util::connect_tcp(host, port).await?;
         self.inner.connect(domain, stream).await
     }
 }
@@ -279,6 +295,10 @@ mod tests {
     }
 
     fn generate_server_cert(issuer: &Issuer<'_, KeyPair>) -> ServerCert {
+        generate_server_cert_with_key(issuer, KeyPair::generate().unwrap())
+    }
+
+    fn generate_server_cert_with_key(issuer: &Issuer<'_, KeyPair>, signing_key: KeyPair) -> ServerCert {
         let serial_number = SerialNumber::from_slice(uuid::Uuid::new_v4().as_bytes().as_slice());
         let mut params = CertificateParams::new(vec![HOSTNAME.to_string()]).unwrap();
         params.serial_number = Some(serial_number.clone());
@@ -286,7 +306,6 @@ mod tests {
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         params.distinguished_name.push(rcgen::DnType::CommonName, "server");
 
-        let signing_key = KeyPair::generate().unwrap();
         let cert = params.signed_by(&signing_key, issuer).unwrap();
         ServerCert { cert, signing_key, serial_number }
     }
@@ -307,8 +326,11 @@ mod tests {
 
     impl TlsListener {
         async fn listen(roots: RootCertStore, server_cert: ServerCert) -> Self {
-            let verifier = WebPkiClientVerifier::builder(roots.into()).build().unwrap();
-            let server_config = ServerConfig::builder()
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone()).build().unwrap();
+            let server_config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(
                     vec![server_cert.cert.der().clone()],
@@ -360,8 +382,9 @@ mod tests {
 
         let client = options.into_client().unwrap();
 
-        let (_server_stream, _client_stream) =
+        let (_server_stream, client_stream) =
             join!(listener.accept(), async { client.connect(host, listener.local_port()).await.unwrap() });
+        assert!(client_stream.get_ref().0.nodelay().unwrap());
     }
 
     #[asyncs::test]
@@ -383,6 +406,98 @@ mod tests {
         hostname_verification(false, MISTMATCH_HOSTNAME, true).await;
     }
 
+    #[asyncs::test]
+    async fn invalid_crls() {
+        let (ca, listener) = listen().await;
+        let invalid_ca = ca.pem() + "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n";
+        let options = TlsOptions::new().with_pem_ca(&invalid_ca).unwrap();
+        assert!(options.clone().into_client().is_err());
+        assert!(unsafe { options.with_no_hostname_verification() }.into_client().is_err());
+
+        // Updated certs with invalid crls are skipped.
+        let client_cert = generate_client_cert("client1", &ca.issuer);
+        let dynamic_certs = TlsDynamicCerts::new(
+            TlsCerts::builder()
+                .with_ca(TlsCa::from_pem(&ca.pem()).unwrap())
+                .with_identity(
+                    TlsIdentity::from_pem(&client_cert.cert.pem(), &client_cert.signing_key.serialize_pem()).unwrap(),
+                )
+                .build()
+                .unwrap(),
+        );
+        let options = unsafe { TlsOptions::new().with_certs(dynamic_certs.clone()).with_no_hostname_verification() };
+        let client = options.into_client().unwrap();
+        dynamic_certs.update_ca(TlsCa::from_pem(&invalid_ca).unwrap());
+        assert_client_name(&listener, &client, "client1").await;
+    }
+
+    #[asyncs::test]
+    async fn invalid_server_name() {
+        let (ca, listener) = listen().await;
+        let client = TlsOptions::new().with_pem_ca(&ca.pem()).unwrap().into_client().unwrap();
+        // "127.1" resolves to 127.0.0.1 but is not a valid tls server name.
+        let err = client.connect("127.1", listener.local_port()).await.err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    // Signs with pkcs1 whatever the client offers. Tls 1.2 allows it but tls 1.3 forbids it in handshake.
+    #[derive(Debug)]
+    struct Pkcs1SigningKey(Arc<dyn rustls::sign::SigningKey>);
+
+    impl rustls::sign::SigningKey for Pkcs1SigningKey {
+        fn choose_scheme(&self, _offered: &[rustls::SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+            self.0.choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
+        }
+
+        fn algorithm(&self) -> rustls::SignatureAlgorithm {
+            self.0.algorithm()
+        }
+    }
+
+    #[asyncs::test]
+    async fn tls13_signature_scheme() {
+        let ca = generate_ca_cert();
+        let rsa_key = KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256).unwrap();
+        let server_cert = generate_server_cert_with_key(&ca.issuer, rsa_key);
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key = provider
+            .key_provider
+            .load_private_key(PrivatePkcs8KeyDer::from(server_cert.signing_key.serialize_der()).into())
+            .unwrap();
+        let key = rustls::sign::CertifiedKey::new(vec![server_cert.cert.der().clone()], Arc::new(Pkcs1SigningKey(key)));
+        let server_config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(key)));
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind((HOSTNAME, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        for hostname_verification in [true, false] {
+            let mut options = TlsOptions::new().with_pem_ca(&ca.pem()).unwrap();
+            if !hostname_verification {
+                options = unsafe { options.with_no_hostname_verification() };
+            }
+            let client = options.into_client().unwrap();
+            let (_, result) = join!(
+                async {
+                    let (stream, _addr) = listener.accept().await.unwrap();
+                    let _ = acceptor.accept(stream).await;
+                },
+                client.connect(HOSTNAME, port)
+            );
+            let Err(err) = result else {
+                panic!("tls 1.3 handshake signed with pkcs1 accepted, hostname verification: {hostname_verification}");
+            };
+            let err = err.get_ref().and_then(|err| err.downcast_ref::<rustls::Error>());
+            assert_eq!(
+                err,
+                Some(&rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme))
+            );
+        }
+    }
+
     async fn assert_client_name(listener: &TlsListener, client: &TlsClient, client_name: &str) {
         let (server_stream, _client_stream) =
             join!(listener.accept(), async { client.connect(HOSTNAME, listener.local_port()).await.unwrap() });
@@ -392,6 +507,30 @@ mod tests {
         let cert = X509Certificate::from_der(peer_cert[0].as_ref()).unwrap().1;
         let name = cert.subject().iter_common_name().next().unwrap();
         assert_eq!(name.as_str().unwrap(), client_name);
+    }
+
+    #[cfg(not(feature = "fips-only"))]
+    #[asyncs::test]
+    #[test_fork::fork]
+    async fn with_process_default_provider() {
+        let (ca, _listener) = listen().await;
+        let create_config = || {
+            let certs = TlsCerts::builder().with_ca(TlsCa::from_pem(&ca.pem()).unwrap()).build().unwrap();
+            TlsClient::create_config(super::TlsClientOptions {
+                certs,
+                hostname_verification: true,
+                #[cfg(feature = "fips")]
+                fips: false,
+            })
+            .unwrap()
+        };
+
+        create_config();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+
+        rustls::crypto::aws_lc_rs::default_provider().install_default().unwrap();
+        let installed = rustls::crypto::CryptoProvider::get_default().unwrap();
+        assert!(Arc::ptr_eq(installed, create_config().crypto_provider()));
     }
 
     #[cfg(feature = "fips")]

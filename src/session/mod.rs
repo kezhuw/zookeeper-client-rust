@@ -6,13 +6,15 @@ mod types;
 mod watch;
 mod xid;
 
+use std::io::ErrorKind;
 use std::pin::pin;
-use std::sync::Weak;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use asyncs::{select, sync};
-use futures::channel::mpsc;
+use futures::channel::mpsc::{self, TryRecvError};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{AsyncWriteExt, StreamExt};
@@ -47,6 +49,10 @@ use crate::tls::TlsOptions;
 pub const PASSWORD_LEN: usize = 16;
 pub const DEFAULT_SESSION_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Capacity the receive buffer drops back to once it is empty and above four times this, so it
+/// does not keep the size of the largest reply for the life of the client.
+const RECV_BUF_RETAINED_CAPACITY: usize = 64 * 1024;
+
 #[derive(Default)]
 pub struct Builder {
     #[cfg(feature = "tls")]
@@ -59,6 +65,7 @@ pub struct Builder {
     session: Option<SessionInfo>,
     session_timeout: Duration,
     connection_timeout: Duration,
+    max_response_size: Option<usize>,
 }
 
 impl Builder {
@@ -96,6 +103,10 @@ impl Builder {
         Self { connection_timeout, ..self }
     }
 
+    pub fn with_max_response_size(self, max_response_size: usize) -> Self {
+        Self { max_response_size: Some(max_response_size), ..self }
+    }
+
     pub fn build(self, requester: Weak<mpsc::UnboundedSender<Request>>) -> Result<Session, Error> {
         let session = match self.session {
             Some(session) => {
@@ -112,6 +123,8 @@ impl Builder {
         };
         if self.session_timeout < Duration::ZERO {
             return Err(Error::BadArguments(&"session timeout must not be negative"));
+        } else if self.session_timeout.as_millis() > i32::MAX as u128 {
+            return Err(Error::BadArguments(&"session timeout must not exceed i32::MAX milliseconds"));
         } else if self.connection_timeout < Duration::ZERO {
             return Err(Error::BadArguments(&"connection timeout must not be negative"));
         }
@@ -123,6 +136,7 @@ impl Builder {
         #[cfg(not(feature = "tls"))]
         let connector = Connector::new();
         let (state_sender, _state_receiver) = sync::watch::channel(SessionState::Disconnected);
+        let timeout = if self.session_timeout.is_zero() { DEFAULT_SESSION_TIMEOUT } else { self.session_timeout };
         let now = Instant::now();
         let watch_manager = WatchManager::new(requester);
         let mut session = Session {
@@ -130,6 +144,7 @@ impl Builder {
             detached: self.detached,
 
             configured_connection_timeout: self.connection_timeout,
+            max_response_size: self.max_response_size.unwrap_or(usize::MAX),
 
             last_zxid: session.last_zxid,
             last_recv: now,
@@ -146,6 +161,8 @@ impl Builder {
 
             session,
             session_timeout: self.session_timeout,
+            requested_session_timeout: timeout,
+            shared_session_timeout: Default::default(),
             session_state: SessionState::Disconnected,
 
             authes: self.authes,
@@ -153,7 +170,6 @@ impl Builder {
             watch_manager,
             background_jobs: FuturesUnordered::new(),
         };
-        let timeout = if self.session_timeout.is_zero() { DEFAULT_SESSION_TIMEOUT } else { self.session_timeout };
         session.reset_timeout(timeout);
         Ok(session)
     }
@@ -166,6 +182,7 @@ pub struct Session {
     connector: Connector,
 
     configured_connection_timeout: Duration,
+    max_response_size: usize,
 
     last_zxid: i64,
     last_recv: Instant,
@@ -178,6 +195,10 @@ pub struct Session {
     pub session: SessionInfo,
     session_state: SessionState,
     pub session_timeout: Duration,
+    /// Sent in every connect request, so a server clamping it does not affect later connections.
+    requested_session_timeout: Duration,
+    /// [Self::session_timeout] in milliseconds for clients to read.
+    pub shared_session_timeout: Arc<AtomicU32>,
 
     #[cfg(any(feature = "sasl-digest-md5", feature = "sasl-gssapi"))]
     sasl_options: Option<SaslOptions>,
@@ -195,6 +216,47 @@ pub struct Session {
     background_jobs: FuturesUnordered<BoxFuture<'static, ()>>,
 }
 
+/// Owns what the session task serves. Its drop fails all pending requests with the terminal state,
+/// after closing the session first if the task did not finish, e.g. its runtime shut down or it
+/// panicked.
+pub struct SessionTask {
+    session: Session,
+    depot: Depot,
+    requester: mpsc::UnboundedReceiver<Request>,
+}
+
+impl SessionTask {
+    pub fn new(session: Session, depot: Depot, requester: mpsc::UnboundedReceiver<Request>) -> Self {
+        Self { session, depot, requester }
+    }
+
+    pub async fn serve(mut self, endpoints: IterableEndpoints, conn: Connection, buf: Vec<u8>) {
+        self.session.serve(endpoints, conn, buf, &mut self.depot, &mut self.requester).await;
+    }
+}
+
+impl Drop for SessionTask {
+    fn drop(&mut self) {
+        if !self.session.session_state.is_terminated() {
+            warn!("session task dropped before session {} terminated", self.session.session.id);
+            self.session.change_state(SessionState::Closed);
+        }
+        let err = self.session.state_error();
+        self.requester.close();
+        loop {
+            match self.requester.try_recv() {
+                Ok(request) => {
+                    request.into_responser().send(Err(err.clone()));
+                },
+                // A sender is in the middle of pushing its request.
+                Err(TryRecvError::Empty) => std::thread::yield_now(),
+                Err(TryRecvError::Closed) => break,
+            }
+        }
+        self.depot.terminate(err);
+    }
+}
+
 impl Session {
     pub fn builder() -> Builder {
         Builder::default()
@@ -203,14 +265,6 @@ impl Session {
     fn is_readonly_allowed(&self) -> bool {
         // Session downgrade is not allowed as partitioned session will expired finally by quorum.
         self.readonly && self.session.readonly
-    }
-
-    async fn close_requester(mut requester: mpsc::UnboundedReceiver<Request>, err: &Error) {
-        requester.close();
-        while let Some(request) = requester.next().await {
-            let responser = request.into_responser();
-            responser.send(Err(err.clone()));
-        }
     }
 
     pub fn subscribe_state(&self) -> sync::watch::Receiver<SessionState> {
@@ -223,14 +277,14 @@ impl Session {
         mut endpoints: IterableEndpoints,
         conn: Connection,
         mut buf: Vec<u8>,
-        mut depot: Depot,
-        mut requester: mpsc::UnboundedReceiver<Request>,
+        depot: &mut Depot,
+        requester: &mut mpsc::UnboundedReceiver<Request>,
     ) {
         endpoints.cycle();
         endpoints.reset();
-        self.serve_once(conn, &mut endpoints, &mut buf, &mut depot, &mut requester).await;
+        self.serve_once(conn, &mut endpoints, &mut buf, depot, requester).await;
         while !self.session_state.is_terminated() {
-            let conn = match self.start(&mut endpoints, &mut buf, &mut depot).await {
+            let conn = match self.start(&mut endpoints, &mut buf, depot).await {
                 Err(err) => {
                     warn!("fail to connect to cluster {:?} due to {}", endpoints.endpoints(), err);
                     self.resolve_start_error(&err);
@@ -239,11 +293,8 @@ impl Session {
                 Ok(conn) => conn,
             };
             endpoints.reset();
-            self.serve_once(conn, &mut endpoints, &mut buf, &mut depot, &mut requester).await;
+            self.serve_once(conn, &mut endpoints, &mut buf, depot, requester).await;
         }
-        let err = self.state_error();
-        Self::close_requester(requester, &err).await;
-        depot.terminate(err);
     }
 
     fn state_error(&self) -> Error {
@@ -441,6 +492,7 @@ impl Session {
         self.connector.set_timeout(8 * tick);
         self.session_timeout = session_timeout.max(self.connector.timeout());
         self.session_expired_timeout = self.session_timeout * 7 / 5;
+        self.shared_session_timeout.store(self.session_timeout.as_millis() as u32, Ordering::Relaxed);
     }
 
     fn complete_connect(&mut self) {
@@ -452,7 +504,7 @@ impl Session {
         let response = record::unmarshal::<ConnectResponse>(&mut body)?;
         debug!("received connect response: {response:?}");
         let session_id = SessionId(response.session_id);
-        if session_id.0 == 0 {
+        if session_id.0 == 0 || response.session_timeout <= 0 {
             return Err(Error::SessionExpired);
         } else if !self.is_readonly_allowed() && response.readonly {
             return Err(Error::UnexpectedError(format!(
@@ -477,21 +529,38 @@ impl Session {
         Ok(())
     }
 
+    /// Reads the next response, but fails on a length prefix over the max response size, so the
+    /// body of an oversized response is never buffered.
+    fn try_read_response<'a>(&self, buf: &mut &'a [u8]) -> Result<Option<&'a [u8]>, Error> {
+        if let &[a, b, c, d, ..] = *buf {
+            let len = i32::from_be_bytes([a, b, c, d]);
+            if usize::try_from(len).is_ok_and(|len| len > self.max_response_size) {
+                let message = format!("response of {len} bytes exceeds max response size {}", self.max_response_size);
+                warn!("{message}");
+                return Err(Error::with_message(message));
+            }
+        }
+        Ok(record::try_deserialize::<&[u8]>(buf)?)
+    }
+
     fn handle_recv_buf(&mut self, recved: &mut Vec<u8>, depot: &mut Depot) -> Result<(), Error> {
         let mut reading = recved.as_slice();
         if self.session_state == SessionState::Disconnected {
-            if let Some(body) = record::try_deserialize::<&[u8]>(&mut reading)? {
+            if let Some(body) = self.try_read_response(&mut reading)? {
                 self.handle_connect_response(body)?;
             } else {
                 return Ok(());
             }
         }
-        while let Some(mut body) = record::try_deserialize::<&[u8]>(&mut reading)? {
+        while let Some(mut body) = self.try_read_response(&mut reading)? {
             let header: ReplyHeader = record::unmarshal(&mut body)?;
             self.handle_reply(header, body, depot)?;
         }
         let consumed_bytes = recved.len() - reading.len();
         recved.drain(..consumed_bytes);
+        if recved.is_empty() && recved.capacity() > 4 * RECV_BUF_RETAINED_CAPACITY {
+            recved.shrink_to(RECV_BUF_RETAINED_CAPACITY);
+        }
         self.last_recv = Instant::now();
         Ok(())
     }
@@ -612,7 +681,7 @@ impl Session {
         let request = ConnectRequest {
             protocol_version: 0,
             last_zxid_seen: self.last_zxid,
-            timeout: self.session_timeout.as_millis() as i32,
+            timeout: self.requested_session_timeout.as_millis() as i32,
             session_id: if self.session.readonly { 0 } else { self.session.id.0 },
             password: self.session.password.as_slice(),
             readonly: self.is_readonly_allowed(),
@@ -655,7 +724,15 @@ impl Session {
         };
         let mut conn = match self.connector.connect(endpoint, deadline).await {
             Err(err) => {
-                debug!("fails in connecting to {} due to {:?}", endpoint, err);
+                // Refused, reset or timed out connections are routine while servers restart. Others,
+                // e.g. tls handshake failures, mostly come from misconfiguration, so do not hide them.
+                match err.kind() {
+                    ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::TimedOut => debug!("fails in connecting to {} due to {:?}", endpoint, err),
+                    _ => warn!("fails in connecting to {} due to {}", endpoint, err),
+                }
                 return Err(Error::ConnectionLoss);
             },
             Ok(conn) => {
@@ -718,5 +795,46 @@ impl Session {
             };
         }
         Err(last_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_max_response_size() {
+        let mut depot = Depot::new();
+        let mut session = Session::builder().with_max_response_size(1024).build(Weak::new()).unwrap();
+        // Only the length prefix is in, so an oversized response fails before its body is buffered.
+        session.handle_recv_buf(&mut 1024i32.to_be_bytes().to_vec(), &mut depot).unwrap();
+        let err = session.handle_recv_buf(&mut 1025i32.to_be_bytes().to_vec(), &mut depot).unwrap_err();
+        assert_eq!(err, Error::with_message("response of 1025 bytes exceeds max response size 1024"));
+
+        let mut session = Session::builder().build(Weak::new()).unwrap();
+        session.handle_recv_buf(&mut i32::MAX.to_be_bytes().to_vec(), &mut depot).unwrap();
+    }
+
+    /// The receive buffer gives back the room a large reply took once that reply is consumed.
+    #[test]
+    fn recv_buf_shrinks_after_large_reply() {
+        let mut session = Session::builder().build(Weak::new()).unwrap();
+        session.session_state = SessionState::SyncConnected;
+        let mut depot = Depot::new();
+        session.send_ping(&mut depot, Instant::now());
+        futures::executor::block_on(depot.write_to(&mut Vec::new())).unwrap();
+
+        let body_len = 4 * 1024 * 1024;
+        let mut recved = Vec::with_capacity(4096);
+        // Frame length, then the reply header: xid, zxid and err.
+        recved.extend_from_slice(&(16 + body_len as i32).to_be_bytes());
+        recved.extend_from_slice(&i32::from(PredefinedXid::Ping).to_be_bytes());
+        recved.extend_from_slice(&0i64.to_be_bytes());
+        recved.extend_from_slice(&0i32.to_be_bytes());
+        recved.resize(recved.len() + body_len, 0);
+        session.handle_recv_buf(&mut recved, &mut depot).unwrap();
+
+        assert!(recved.is_empty());
+        assert!(recved.capacity() <= RECV_BUF_RETAINED_CAPACITY, "capacity {}", recved.capacity());
     }
 }

@@ -1,3 +1,10 @@
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hash};
+
+use async_net::TcpStream;
+use hashbrown::HashMap;
+use tracing::warn;
+
 use crate::chroot::Chroot;
 use crate::error::Error;
 
@@ -62,10 +69,11 @@ pub fn validate_path<'a>(chroot: Chroot<'a>, path: &'a str, allow_trailing_slash
 
 pub fn strip_root_path<'a>(server_path: &'a str, root: &str) -> Result<&'a str, Error> {
     if let Some(client_path) = server_path.strip_prefix(root) {
-        if client_path.is_empty() {
+        if !client_path.is_empty() {
+            return Ok(client_path);
+        } else if !root.is_empty() {
             return Ok(&server_path[..1]);
         }
-        return Ok(client_path);
     }
     Err(Error::UnexpectedError(format!("server path {server_path} is not descendant of root {root}")))
 }
@@ -81,10 +89,60 @@ pub fn drain_root_path(server_path: &mut String, root: &str) -> Result<(), Error
     Err(Error::UnexpectedError(format!("server path {server_path} is not descendant of root {root}")))
 }
 
+/// Connects to `host:port` with `TCP_NODELAY` set.
+pub async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect((host, port)).await?;
+    // Requests are small and pipelined, so do not let Nagle's algorithm hold them back.
+    if let Err(err) = stream.set_nodelay(true) {
+        warn!("fail to set TCP_NODELAY on connection to {}:{}: {}", host, port, err);
+    }
+    Ok(stream)
+}
+
 #[allow(dead_code)]
 pub fn into_client_path(mut server_path: String, root: &str) -> Result<String, Error> {
     drain_root_path(&mut server_path, root)?;
     Ok(server_path)
+}
+
+/// Capacity above which [ShrinkSparse] gives memory back.
+pub const SPARSE_MIN_CAPACITY: usize = 1024;
+
+/// Gives back capacity left over from a spike.
+///
+/// A collection shrinks to twice its length once its capacity is above [SPARSE_MIN_CAPACITY] and
+/// less than a quarter of it is used. The gap between the two bounds keeps a collection that
+/// grows and drains around a steady size from reallocating over and over.
+pub trait ShrinkSparse {
+    fn shrink_sparse(&mut self);
+}
+
+fn sparse_capacity(len: usize, capacity: usize) -> Option<usize> {
+    (capacity > SPARSE_MIN_CAPACITY && len < capacity / 4).then_some(2 * len)
+}
+
+impl<T> ShrinkSparse for Vec<T> {
+    fn shrink_sparse(&mut self) {
+        if let Some(capacity) = sparse_capacity(self.len(), self.capacity()) {
+            self.shrink_to(capacity);
+        }
+    }
+}
+
+impl<T> ShrinkSparse for VecDeque<T> {
+    fn shrink_sparse(&mut self) {
+        if let Some(capacity) = sparse_capacity(self.len(), self.capacity()) {
+            self.shrink_to(capacity);
+        }
+    }
+}
+
+impl<K: Eq + Hash, V, S: BuildHasher> ShrinkSparse for HashMap<K, V, S> {
+    fn shrink_sparse(&mut self) {
+        if let Some(capacity) = sparse_capacity(self.len(), self.capacity()) {
+            self.shrink_to(capacity);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +216,10 @@ mod tests {
         assert_eq!(
             strip_root_path("/abc/efg", "/abcd").unwrap_err(),
             Error::UnexpectedError("server path /abc/efg is not descendant of root /abcd".to_string())
+        );
+        assert_eq!(
+            strip_root_path("", "").unwrap_err(),
+            Error::UnexpectedError("server path  is not descendant of root ".to_string())
         );
     }
 

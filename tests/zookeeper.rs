@@ -14,7 +14,8 @@ use async_io::Timer;
 use async_net::{TcpListener, TcpStream};
 use asyncs::select;
 use asyncs::task::TaskHandle;
-use bytes::Buf;
+use bytes::{Buf, BufMut};
+use futures::future::try_join_all;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures::prelude::*;
 use ignore_result::Ignore;
@@ -198,6 +199,94 @@ async fn test_connect_session_expired() {
 
     assert_that!(cluster.custom_client(None, |connector| connector.with_session(session)).await.unwrap_err())
         .is_equal_to(zk::Error::SessionExpired);
+}
+
+#[rstest]
+#[case::max(Duration::MAX)]
+#[case::days_30(Duration::from_secs(30 * 24 * 3600))]
+#[asyncs::test]
+#[test_log::test]
+async fn test_connect_session_timeout_too_large(#[case] timeout: Duration) {
+    assert_that!(zk::Client::connector()
+        .with_session_timeout(timeout)
+        .with_fail_eagerly()
+        .connect("127.0.0.1:100")
+        .await
+        .unwrap_err())
+    .is_equal_to(zk::Error::BadArguments(&"session timeout must not exceed i32::MAX milliseconds"));
+}
+
+/// Reads a `ConnectRequest` and returns its session timeout and session id.
+async fn read_connect_request(stream: &mut TcpStream) -> (i32, i64) {
+    let packet = PortForwarder::read_packet(stream).await.unwrap();
+    let mut buf = &packet[12..];
+    (buf.get_i32(), buf.get_i64())
+}
+
+async fn write_connect_response(stream: &mut TcpStream, timeout: i32, session_id: i64) {
+    let mut packet = vec![];
+    packet.put_i32(0);
+    packet.put_i32(timeout);
+    packet.put_i64(session_id);
+    packet.put_i32(16);
+    packet.put_slice(&[1; 16]);
+    packet.put_u8(0);
+    PortForwarder::write_packet(stream, &packet).await.unwrap();
+}
+
+/// Replies the ping that client sends right after session established.
+async fn reply_ping(stream: &mut TcpStream) {
+    let packet = PortForwarder::read_packet(stream).await.unwrap();
+    assert_that!((&packet[..]).get_i32()).is_equal_to(-2);
+    let mut reply = vec![];
+    reply.put_i32(-2);
+    reply.put_i64(0);
+    reply.put_i32(0);
+    PortForwarder::write_packet(stream, &reply).await.unwrap();
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_connect_session_timeout_renegotiated() {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let connecting = asyncs::spawn(async move {
+        zk::Client::connector().with_session_timeout(Duration::from_secs(10)).connect(&addr).await
+    });
+
+    // This server clamps session timeout to its maxSessionTimeout.
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_that!(read_connect_request(&mut stream).await).is_equal_to((10000, 0));
+    write_connect_response(&mut stream, 4000, 1).await;
+    reply_ping(&mut stream).await;
+    let client = connecting.await.unwrap().unwrap();
+    assert_that!(client.session_timeout()).is_equal_to(Duration::from_secs(4));
+
+    // Next server grants the requested session timeout.
+    drop(stream);
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_that!(read_connect_request(&mut stream).await).is_equal_to((10000, 1));
+    write_connect_response(&mut stream, 10000, 1).await;
+    reply_ping(&mut stream).await;
+    client.state_watcher().wait(zk::SessionState::SyncConnected, None).await;
+    assert_that!(client.session_timeout()).is_equal_to(Duration::from_secs(10));
+}
+
+#[rstest]
+#[case::zero(0)]
+#[case::negative(-1)]
+#[asyncs::test]
+#[test_log::test]
+async fn test_connect_session_expired_on_nonpositive_timeout(#[case] timeout: i32) {
+    let listener = TcpListener::bind(("127.0.0.1", 0u16)).await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let connecting = asyncs::spawn(async move {
+        zk::Client::connector().with_session_timeout(Duration::from_secs(4)).connect(&addr).await
+    });
+    let (mut stream, _) = listener.accept().await.unwrap();
+    read_connect_request(&mut stream).await;
+    write_connect_response(&mut stream, timeout, 1).await;
+    assert_that!(connecting.await.unwrap().unwrap_err()).is_equal_to(zk::Error::SessionExpired);
 }
 
 #[derive(Copy, Clone)]
@@ -970,6 +1059,27 @@ async fn test_max_request_size() {
 
 #[asyncs::test]
 #[test_log::test]
+async fn test_max_response_size() {
+    let cluster = Cluster::new().await;
+    let client = cluster.custom_client(None, |connector| connector.with_max_response_size(1024)).await.unwrap();
+
+    // xid(4) + zxid(8) + err(4) + data(4 + n) + stat(68)
+    let data = vec![0u8; 1024 - 88];
+    client.create("/a", &data, PERSISTENT_OPEN).await.unwrap();
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(data.clone());
+
+    // The connection drops on the oversized reply, so it fails again after reconnect.
+    client.create("/b", &[0u8; 1024 - 88 + 1], PERSISTENT_OPEN).await.unwrap();
+    assert_that!(client.get_data("/b").await.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+    assert_that!(client.get_data("/b").await.unwrap_err()).is_equal_to(zk::Error::ConnectionLoss);
+
+    // The session survives.
+    assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to(data);
+    assert_that!(client.state()).is_equal_to(zk::SessionState::SyncConnected);
+}
+
+#[asyncs::test]
+#[test_log::test]
 async fn test_connection_loss_on_unresponsive_server() {
     let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
 
@@ -993,6 +1103,75 @@ async fn test_connection_loss_on_unresponsive_server() {
     state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
     // The request failed with ConnectionLoss, though it did take effect.
     assert_that!(client.get_data("/a").await.unwrap().0).is_equal_to("a1".as_bytes().to_vec());
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_resend_watches_in_multiple_packets() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+
+    let client = zk::Client::connect(&forwarder.local_addr().to_string()).await.unwrap();
+    let mut state_watcher = client.state_watcher();
+    let writer = cluster.client(None).await;
+    let create = |path: &String| writer.create(path, Default::default(), PERSISTENT_OPEN);
+
+    // 5 watch kinds x 100 paths x about 610 bytes is about 300KB, so the resend needs 3 SetWatches packets.
+    let paths = |kind: &str| (0..100).map(|i| format!("/{kind}-{i}-{}", "x".repeat(600))).collect::<Vec<_>>();
+    let (data, exist, child, persistent, recursive) =
+        (paths("data"), paths("exist"), paths("child"), paths("persistent"), paths("recursive"));
+    try_join_all(data.iter().chain(&child).map(&create)).await.unwrap();
+
+    let data_watchers = try_join_all(data.iter().map(|path| client.get_and_watch_data(path))).await.unwrap();
+    let exist_watchers = try_join_all(exist.iter().map(|path| client.check_and_watch_stat(path))).await.unwrap();
+    let child_watchers = try_join_all(child.iter().map(|path| client.list_and_watch_children(path))).await.unwrap();
+    let persistent_watchers =
+        try_join_all(persistent.iter().map(|path| client.watch(path, zk::AddWatchMode::Persistent))).await.unwrap();
+    let recursive_watchers =
+        try_join_all(recursive.iter().map(|path| client.watch(path, zk::AddWatchMode::PersistentRecursive)))
+            .await
+            .unwrap();
+
+    // Drop the connection after next notification, the session stays.
+    let (_, trigger_watcher) = client.check_and_watch_stat("/trigger").await.unwrap();
+    forwarder.interceptor().unwrap().intercept(ForwardCommand::DisconnectAfterXidResponse { xid: -1 });
+    writer.create("/trigger", Default::default(), PERSISTENT_OPEN).await.unwrap();
+    trigger_watcher.changed().await;
+    state_watcher.wait(zk::SessionState::Disconnected, Some(Duration::from_secs(60))).await;
+    state_watcher.wait(zk::SessionState::SyncConnected, Some(Duration::from_secs(60))).await;
+
+    // Requests are served after all SetWatches replies, so watches are set again from here.
+    assert_that!(client.check_stat("/trigger").await.unwrap()).is_some();
+
+    try_join_all(data.iter().map(|path| writer.set_data(path, Default::default(), None))).await.unwrap();
+    try_join_all(exist.iter().chain(&persistent).chain(&recursive).map(&create)).await.unwrap();
+    try_join_all(child.iter().map(|path| writer.create(&format!("{path}/0"), Default::default(), PERSISTENT_OPEN)))
+        .await
+        .unwrap();
+
+    for ((_, _, watcher), path) in data_watchers.into_iter().zip(&data) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeDataChanged, path));
+    }
+    for ((_, watcher), path) in exist_watchers.into_iter().zip(&exist) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeCreated, path));
+    }
+    for ((_, watcher), path) in child_watchers.into_iter().zip(&child) {
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeChildrenChanged, path));
+    }
+    let persistent_paths = persistent.iter().chain(&recursive);
+    for (mut watcher, path) in persistent_watchers.into_iter().chain(recursive_watchers).zip(persistent_paths) {
+        assert_eq!(watcher.changed().await, zk::WatchedEvent::new_session(zk::SessionState::Disconnected));
+        assert_eq!(watcher.changed().await, zk::WatchedEvent::new_session(zk::SessionState::SyncConnected));
+        let event = watcher.changed().await;
+        assert_eq!((event.event_type, &event.path), (zk::EventType::NodeCreated, path));
+    }
+    assert_eq!(client.state(), zk::SessionState::SyncConnected);
 }
 
 #[asyncs::test]
@@ -2095,6 +2274,10 @@ async fn test_session_event() {
     let event = persistent_watcher.changed().await;
     assert_eq!(event.event_type, zk::EventType::Session);
     assert_eq!(event.session_state, zk::SessionState::Expired);
+    select! {
+        _ = persistent_watcher.changed() => panic!("expect no event after terminal event"),
+        _ = Timer::after(Duration::from_millis(10)) => {},
+    }
 
     assert_eq!(event, oneshot_watcher1.changed().await);
     assert_eq!(event, oneshot_watcher2.changed().await);
@@ -2103,6 +2286,25 @@ async fn test_session_event() {
 
     // All operations will get session expired after observing it.
     assert_eq!(client.get_data("/a/no-exist-path").await.unwrap_err(), zk::Error::SessionExpired);
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_session_event_closed() {
+    let cluster = Cluster::new().await;
+    let client = cluster.client(None).await;
+
+    let (_, _, oneshot_watcher) = client.get_and_watch_data("/").await.unwrap();
+    let mut persistent_watcher = client.watch("/", zk::AddWatchMode::PersistentRecursive).await.unwrap();
+    drop(client);
+
+    let event = zk::WatchedEvent::new_session(zk::SessionState::Closed);
+    assert_eq!(event, persistent_watcher.changed().await);
+    select! {
+        _ = persistent_watcher.changed() => panic!("expect no event after terminal event"),
+        _ = Timer::after(Duration::from_millis(10)) => {},
+    }
+    assert_eq!(event, oneshot_watcher.changed().await);
 }
 
 #[asyncs::test]
@@ -2148,6 +2350,54 @@ async fn test_client_detach() {
     assert_eq!(zk::SessionState::Closed, state_watcher.changed().await);
 
     cluster.custom_client(None, |connector| connector.with_session(session)).await.unwrap();
+}
+
+struct LocalPoolSpawner(futures::executor::LocalSpawner);
+
+impl asyncs::task::Spawn for LocalPoolSpawner {
+    fn spawn(&self, task: asyncs::task::Task) {
+        use futures::task::SpawnExt;
+        self.0.spawn(Box::into_pin(task.future)).unwrap();
+    }
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_client_session_task_dropped() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Raw)).await;
+    let cluster_addr =
+        SocketAddr::new("127.0.0.1".parse().unwrap(), cluster.by_id(1).get_host_port_ipv4(2181).unwrap());
+    let forwarder = PortForwarder::new(cluster_addr).await;
+    let connect_string = forwarder.local_addr().to_string();
+    let interceptor = forwarder.interceptor.clone();
+
+    // Run the session task on a pool that is dropped, as a runtime shutdown would do, while the
+    // client lives on.
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut pool = futures::executor::LocalPool::new();
+        let spawner = LocalPoolSpawner(pool.spawner());
+        let _enter = asyncs::task::enter(&spawner);
+        let client = pool.run_until(zk::Client::connector().connect(&connect_string)).unwrap();
+        let state_watcher = client.state_watcher();
+        interceptor.lock().unwrap().take().unwrap().intercept(ForwardCommand::DropServerPackets);
+        let in_flight = client.get_data("/");
+        pool.run_until_stalled();
+        let queued = client.get_data("/");
+        drop(pool);
+        sender.send((client, state_watcher, in_flight, queued)).ignore();
+    });
+    let (client, mut state_watcher, in_flight, queued) = receiver.await.unwrap();
+
+    assert_that!(client.state()).is_equal_to(zk::SessionState::Closed);
+    assert_that!(in_flight.await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(queued.await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(client.get_data("/").await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    assert_that!(client.mkdir("/a/b", PERSISTENT_OPEN).await.unwrap_err()).is_equal_to(zk::Error::ClientClosed);
+    select! {
+        state = state_watcher.changed() => assert_that!(state).is_equal_to(zk::SessionState::Closed),
+        _ = Timer::after(Duration::from_secs(5)) => panic!("expect Closed after session task dropped"),
+    }
 }
 
 #[asyncs::test]
@@ -2281,6 +2531,22 @@ fn generate_client_cert(cn: &str, issuer: &Issuer<'_, KeyPair>) -> (Certificate,
 #[cfg(feature = "tls")]
 #[asyncs::test]
 #[test_log::test]
+async fn test_tls_invalid_server_name() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Tls)).await;
+    let port = cluster.by_id(1).get_host_port_ipv4(2181).unwrap();
+
+    // "127.1" resolves to 127.0.0.1 but is not a valid tls server name.
+    let invalid = format!("tcp+tls://127.1:{port}");
+    let err = cluster.connector().with_fail_eagerly().connect(&invalid).await.unwrap_err();
+    assert_eq!(err, zk::Error::NoHosts);
+
+    let client = cluster.connector().connect(&format!("{invalid},tcp+tls://127.0.0.1:{port}")).await.unwrap();
+    client.list_children("/").await.unwrap();
+}
+
+#[cfg(feature = "tls")]
+#[asyncs::test]
+#[test_log::test]
 async fn test_tls() {
     let cluster = Cluster::with_options(Default::default(), Some(Encryption::Tls)).await;
     let client = cluster.client(None).await;
@@ -2293,6 +2559,64 @@ async fn test_tls() {
     let client2 = cluster.client_x(None).await;
     assert_eq!(client1.get_data("/a").await.unwrap().0, b"my_data".to_vec());
     assert_eq!(client2.get_data("/a").await.unwrap_err(), zk::Error::NoAuth);
+}
+
+#[cfg(feature = "tls")]
+#[derive(Clone, Default)]
+struct WarnLogs(Arc<Mutex<Vec<String>>>);
+
+#[cfg(feature = "tls")]
+impl tracing::Subscriber for WarnLogs {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visitor<'a>(&'a mut String);
+        impl tracing::field::Visit for Visitor<'_> {
+            fn record_debug(&mut self, _field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                write!(self.0, "{value:?}").unwrap();
+            }
+        }
+        let mut message = String::new();
+        event.record(&mut Visitor(&mut message));
+        self.0.lock().unwrap().push(message);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[cfg(feature = "tls")]
+#[asyncs::test]
+#[test_log::test]
+async fn test_tls_untrusted_server() {
+    use tracing::instrument::WithSubscriber;
+
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Tls)).await;
+    let (_, untrusted_ca) = generate_ca_cert();
+    let options = zk::TlsOptions::default().with_pem_ca(&untrusted_ca.pem()).unwrap();
+    let logs = WarnLogs::default();
+    let err = cluster
+        .custom_client(None, |connector| connector.with_tls(options).with_fail_eagerly())
+        .with_subscriber(logs.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err, zk::Error::NoHosts);
+    let logs = logs.0.lock().unwrap();
+    assert!(
+        logs.iter().any(|log| log.contains("invalid peer certificate")),
+        "no warning about untrusted server: {logs:?}"
+    );
 }
 
 trait StateWaiter {
