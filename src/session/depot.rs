@@ -11,6 +11,7 @@ use super::types::WatchMode;
 use super::xid::Xid;
 use crate::error::Error;
 use crate::proto::{OpCode, PredefinedXid, RemoveWatchesRequest};
+use crate::util::ShrinkSparse;
 
 /// Borrowed form of `(String, WatchMode)` keys to look up watch paths without allocation.
 #[derive(Hash)]
@@ -34,6 +35,8 @@ pub struct Depot {
     writing_slices: Vec<IoSlice<'static>>,
     writing_operations: VecDeque<Operation>,
     written_operations: HashMap<i32, SessionOperation>,
+    // SetWatches requests share one xid, so their replies are matched in order.
+    written_set_watches: VecDeque<SessionOperation>,
 
     sasl: bool,
     pending_operations: VecDeque<SessionOperation>,
@@ -53,6 +56,7 @@ impl Depot {
             writing_slices: Vec::with_capacity(writing_capacity),
             writing_operations: VecDeque::with_capacity(writing_capacity),
             written_operations: HashMap::with_capacity(128),
+            written_set_watches: VecDeque::new(),
             pending_operations: VecDeque::with_capacity(32),
             watching_paths: HashMap::with_capacity(32),
             unwatching_paths: HashMap::with_capacity(32),
@@ -67,6 +71,7 @@ impl Depot {
         self.writing_slices.clear();
         self.writing_operations.clear();
         self.written_operations.clear();
+        self.written_set_watches.clear();
         self.pending_operations.clear();
         self.watching_paths.clear();
         self.unwatching_paths.clear();
@@ -81,6 +86,9 @@ impl Depot {
             }
             operation.responser.send(Err(err.clone()));
         });
+        for operation in self.written_set_watches.drain(..) {
+            operation.responser.send(Err(err.clone()));
+        }
         self.writing_operations.drain(..).for_each(|operation| {
             if let Operation::Session(operation) = operation {
                 if operation.request.get_code() == OpCode::Auth {
@@ -108,14 +116,37 @@ impl Depot {
 
     /// Check whether there is any ongoing operations.
     pub fn is_empty(&self) -> bool {
-        self.writing_operations.is_empty() && self.written_operations.is_empty() && self.pending_operations.is_empty()
+        self.writing_operations.is_empty()
+            && self.written_operations.is_empty()
+            && self.written_set_watches.is_empty()
+            && self.pending_operations.is_empty()
     }
 
     pub fn pop_request(&mut self, xid: i32) -> Result<SessionOperation, Error> {
-        match self.written_operations.remove(&xid) {
+        let operation = if xid == PredefinedXid::SetWatches as i32 {
+            self.written_set_watches.pop_front()
+        } else {
+            self.written_operations.remove(&xid)
+        };
+        match operation {
             None => Err(Error::UnexpectedError(format!("recv response with xid {xid} but no pending request"))),
-            Some(operation) => Ok(operation),
+            Some(operation) => {
+                if self.written_operations.is_empty() {
+                    self.shrink();
+                }
+                Ok(operation)
+            },
         }
+    }
+
+    /// Gives back capacity left over from a burst once no request is in flight.
+    fn shrink(&mut self) {
+        self.writing_slices.shrink_sparse();
+        self.writing_operations.shrink_sparse();
+        self.written_operations.shrink_sparse();
+        self.pending_operations.shrink_sparse();
+        self.watching_paths.shrink_sparse();
+        self.unwatching_paths.shrink_sparse();
     }
 
     fn write_session(&mut self, mut operation: SessionOperation) {
@@ -273,7 +304,11 @@ impl Depot {
                 })
                 .for_each(|operation| {
                     let xid = operation.request.get_xid();
-                    self.written_operations.insert(xid, operation);
+                    if xid == PredefinedXid::SetWatches as i32 {
+                        self.written_set_watches.push_back(operation);
+                    } else {
+                        self.written_operations.insert(xid, operation);
+                    }
                 });
         }
         if written_bytes != 0 {
@@ -293,6 +328,7 @@ mod tests {
     use super::*;
     use crate::chroot::{Chroot, ChrootPath};
     use crate::proto::{AddWatchMode, PersistentWatchRequest};
+    use crate::util::SPARSE_MIN_CAPACITY;
 
     fn add_watch(path: &str) -> SessionOperation {
         let path = ChrootPath::new(Chroot::default(), path, false).unwrap();
@@ -371,5 +407,26 @@ mod tests {
         depot.reset();
 
         assert_eq!(receiver.now_or_never().unwrap().unwrap_err(), Error::ConnectionLoss);
+    }
+
+    /// Queues sized by a burst of requests give the memory back once the burst completes.
+    #[test]
+    fn collections_shrink_after_burst_completes() {
+        let mut depot = Depot::new();
+        for _ in 0..10 * SPARSE_MIN_CAPACITY {
+            depot.push_session(SessionOperation::new_without_body(OpCode::WhoAmI));
+        }
+        let mut written = Vec::new();
+        while depot.has_pending_writes() {
+            futures::executor::block_on(depot.write_to(&mut written)).unwrap();
+        }
+        let xids: Vec<i32> = depot.written_operations.keys().copied().collect();
+        for xid in xids {
+            depot.pop_request(xid).unwrap();
+        }
+
+        assert!(depot.writing_slices.capacity() <= SPARSE_MIN_CAPACITY);
+        assert!(depot.writing_operations.capacity() <= SPARSE_MIN_CAPACITY);
+        assert!(depot.written_operations.capacity() <= SPARSE_MIN_CAPACITY);
     }
 }

@@ -12,7 +12,7 @@ use super::event::WatcherEvent;
 use super::request::{Operation, Request, SessionOperation};
 use super::types::{EventType, SessionState, WatchMode, WatchedEvent};
 use crate::proto::{ErrorCode, OpCode, SetWatchesRequest};
-use crate::util::{Ref, ToRef};
+use crate::util::{Ref, ShrinkSparse, ToRef};
 
 const SET_WATCHES_MAX_BYTES: usize = 128 * 1024;
 
@@ -88,7 +88,8 @@ impl OneshotReceiver {
 
     pub async fn recv(mut self) -> WatchedEvent {
         let receiver = self.receiver.take().unwrap();
-        let event = receiver.await.unwrap();
+        // The sender is dropped without an event only if the session task is gone.
+        let event = receiver.await.unwrap_or_else(|_| WatchedEvent::new_session(SessionState::Closed));
         self.unwatcher.discard();
         event
     }
@@ -99,6 +100,7 @@ pub struct PersistentReceiver {
     // `_unwatcher` is only read through `Drop`, which unregisters the watch.
     _unwatcher: Unwatcher,
     receiver: mpsc::UnboundedReceiver<WatchedEvent>,
+    terminated: bool,
 }
 
 impl PersistentReceiver {
@@ -107,11 +109,17 @@ impl PersistentReceiver {
         receiver: mpsc::UnboundedReceiver<WatchedEvent>,
         unwatch: Weak<mpsc::UnboundedSender<Request>>,
     ) -> Self {
-        PersistentReceiver { _unwatcher: Unwatcher::new(id, unwatch), receiver }
+        PersistentReceiver { _unwatcher: Unwatcher::new(id, unwatch), receiver, terminated: false }
     }
 
     pub async fn recv(&mut self) -> WatchedEvent {
-        self.receiver.next().await.unwrap()
+        if self.terminated {
+            return std::future::pending().await;
+        }
+        // The sender is dropped without a terminal event only if the session task is gone.
+        let event = self.receiver.next().await.unwrap_or_else(|| WatchedEvent::new_session(SessionState::Closed));
+        self.terminated = event.session_state.is_terminated();
+        event
     }
 }
 
@@ -209,6 +217,9 @@ pub struct WatchManager {
 /// Maximum number of paths kept in `cached_paths` for reuse.
 const CACHED_PATHS_MAX: usize = 1000;
 
+/// Maximum number of emptied watches kept in `cached_watches` for reuse.
+const CACHED_WATCHES_MAX: usize = 1000;
+
 impl WatchManager {
     pub fn new(requester: Weak<mpsc::UnboundedSender<Request>>) -> Self {
         WatchManager {
@@ -304,9 +315,11 @@ impl WatchManager {
             self.cached_paths.pop_front();
         }
         self.cached_paths.insert(path);
-        if watch.should_cache() {
+        if watch.should_cache() && self.cached_watches.len() < CACHED_WATCHES_MAX {
             self.cached_watches.push(watch);
         }
+        self.watches.shrink_sparse();
+        self.watching_paths.shrink_sparse();
     }
 
     pub fn dispatch_session_state(&mut self, state: SessionState) {
@@ -485,9 +498,11 @@ mod tests {
     use std::sync::{Arc, Weak};
 
     use futures::channel::mpsc;
+    use futures::FutureExt;
     use test_case::test_case;
 
     use super::*;
+    use crate::util::SPARSE_MIN_CAPACITY;
 
     /// `cached_paths` stays bounded by `CACHED_PATHS_MAX` under sustained
     /// churn on unique paths.
@@ -514,6 +529,23 @@ mod tests {
         );
     }
 
+    /// Removing a burst of watchers gives back the memory the burst took.
+    #[test]
+    fn watch_memory_is_released_after_watchers_are_removed() {
+        let mut wm = WatchManager::new(Weak::new());
+        let depot = Depot::new();
+        let receivers: Vec<_> =
+            (0..10 * CACHED_WATCHES_MAX).map(|i| wm.add_data_watch(&format!("/test/{i}"))).collect();
+        for receiver in receivers.iter() {
+            wm.try_remove_watcher(receiver.unwatcher.id, &depot);
+        }
+
+        assert!(wm.watches.is_empty());
+        assert!(wm.cached_watches.len() <= CACHED_WATCHES_MAX, "cached_watches.len()={}", wm.cached_watches.len());
+        assert!(wm.watches.capacity() <= SPARSE_MIN_CAPACITY, "watches.capacity()={}", wm.watches.capacity());
+        assert!(wm.watching_paths.capacity() <= SPARSE_MIN_CAPACITY);
+    }
+
     #[test_case(&[(OpCode::GetData, WatchMode::Data)], OpCode::SetWatches; "data")]
     #[test_case(&[(OpCode::Exists, WatchMode::Data)], OpCode::SetWatches; "exist")]
     #[test_case(&[(OpCode::GetChildren, WatchMode::Child)], OpCode::SetWatches; "child")]
@@ -530,5 +562,28 @@ mod tests {
         let mut depot = Depot::new();
         manager.resend_watches(0, &mut depot);
         assert_eq!(depot.writing_codes(), vec![expected]);
+    }
+
+    #[asyncs::test]
+    async fn test_oneshot_receiver_sender_dropped() {
+        let mut manager = WatchManager::new(Weak::new());
+        let receiver = manager.add_data_watch("/a");
+        drop(manager);
+        assert_eq!(receiver.recv().await, WatchedEvent::new_session(SessionState::Closed));
+    }
+
+    #[test_case(None, SessionState::Closed; "sender dropped")]
+    #[test_case(Some(SessionState::Expired), SessionState::Expired; "expired")]
+    #[test_case(Some(SessionState::AuthFailed), SessionState::AuthFailed; "auth failed")]
+    #[asyncs::test]
+    async fn test_persistent_receiver_after_terminal(dispatched: Option<SessionState>, expected: SessionState) {
+        let mut manager = WatchManager::new(Weak::new());
+        let mut receiver = manager.add_persistent_watch("/a", WatcherKind::PersistentRecursive);
+        if let Some(state) = dispatched {
+            manager.dispatch_session_state(state);
+        }
+        drop(manager);
+        assert_eq!(receiver.recv().await, WatchedEvent::new_session(expected));
+        assert!(receiver.recv().now_or_never().is_none());
     }
 }

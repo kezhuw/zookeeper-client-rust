@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -215,7 +216,7 @@ impl CreateSequence {
 struct SessionShared {
     version: Version,
     session: SessionInfo,
-    session_timeout: Duration,
+    session_timeout: Arc<AtomicU32>,
     max_request_size: usize,
     requester: Arc<mpsc::UnboundedSender<Request>>,
     state_watcher: StateWatcher,
@@ -269,7 +270,7 @@ impl Client {
         chroot: OwnedChroot,
         version: Version,
         session: SessionInfo,
-        timeout: Duration,
+        timeout: Arc<AtomicU32>,
         max_request_size: usize,
         requester: Arc<mpsc::UnboundedSender<Request>>,
         state_watcher: StateWatcher,
@@ -319,9 +320,9 @@ impl Client {
         self.shared.session.clone()
     }
 
-    /// Negotiated session timeout.
+    /// Session timeout negotiated in latest connection.
     pub fn session_timeout(&self) -> Duration {
-        self.shared.session_timeout
+        Duration::from_millis(self.shared.session_timeout.load(Ordering::Relaxed).into())
     }
 
     /// Latest session state.
@@ -593,10 +594,10 @@ impl Client {
         let receiver = self.send_request(OpCode::GetData, &request);
         Ok(async move {
             let (mut body, watcher) = receiver.await?;
-            let data_len = body.len() - Stat::record_len();
-            let mut stat_buf = &body[data_len..];
-            let stat = record::unmarshal(&mut stat_buf)?;
-            body.truncate(data_len);
+            let mut buf = body.as_slice();
+            let data_len = record::unmarshal_entity::<&[u8]>(&"node data", &mut buf)?.len();
+            let stat = record::unmarshal_entity(&"node stat", &mut buf)?;
+            body.truncate(data_len + 4);
             drop(body.drain(..4));
             Ok((body, stat, watcher))
         })
@@ -1132,9 +1133,8 @@ impl Client {
         let (parent, tree, this) = util::split_path(lock);
         loop {
             let mut children = Self::retry_on_connection_loss(|| self.list_children(parent)).await?;
-            children.retain(|s| {
-                s.len() >= sequence_len && kind.filter(s) && s[s.len() - sequence_len..].parse::<i32>().is_ok()
-            });
+            // Retained names end with `sequence_len` ASCII bytes, so slicing them below is safe.
+            children.retain(|s| kind.filter(s, sequence_len));
             children.sort_unstable_by(|a, b| a[a.len() - sequence_len..].cmp(&b[b.len() - sequence_len..]));
             match children.binary_search_by(|a| a[a.len() - sequence_len..].cmp(&this[this.len() - sequence_len..])) {
                 Ok(0) => return Ok(()),
@@ -1325,12 +1325,15 @@ enum LockPrefixKind<'a> {
 }
 
 impl LockPrefixKind<'_> {
-    fn filter(&self, name: &str) -> bool {
-        match self {
+    fn filter(&self, name: &str, sequence_len: usize) -> bool {
+        let matched = match self {
             Self::Curator { lock_name } => name.contains(lock_name),
             Self::Custom { lock_name } => name.contains(lock_name),
             Self::Shared { prefix } => name.starts_with(prefix),
-        }
+        };
+        // Any sibling could have a multibyte char where the sequence would start.
+        let sequence = name.len().checked_sub(sequence_len).and_then(|i| name.get(i..));
+        matched && sequence.is_some_and(|sequence| sequence.parse::<i32>().is_ok())
     }
 
     fn is_unique(&self) -> bool {
@@ -1696,7 +1699,7 @@ impl Connector {
 
     /// Specifies target session timeout to negotiate with ZooKeeper server.
     ///
-    /// Defaults to 6s.
+    /// Defaults to 6s. It must not exceed `i32::MAX` milliseconds.
     pub fn with_session_timeout(mut self, timeout: Duration) -> Self {
         self.session_timeout = timeout;
         self
@@ -1834,7 +1837,7 @@ impl Connector {
         let mut depot = Depot::new();
         let conn = session.start(&mut endpoints, &mut buf, &mut depot).await?;
         let session_info = session.session.clone();
-        let session_timeout = session.session_timeout;
+        let session_timeout = session.shared_session_timeout.clone();
         let mut state_watcher = StateWatcher::new(session.subscribe_state());
         // Consume all state changes so far.
         state_watcher.state();
@@ -2324,6 +2327,7 @@ mod tests {
     use assertor::*;
 
     use super::*;
+    use crate::record::SerializableRecord;
 
     #[test]
     fn test_create_options_validate() {
@@ -2361,6 +2365,63 @@ mod tests {
             .with_ancestor_options(CreateMode::PersistentSequential.with_acls(Acls::anyone_all()))
             .unwrap_err())
         .is_equal_to(Error::BadArguments(&"directory node must not be sequential"));
+    }
+
+    #[test]
+    fn test_lock_prefix_kind_filter() {
+        let curator = LockPrefixKind::Curator { lock_name: "lock-" };
+        assert!(curator.filter("_c_2c6e3e1c-lock-0000000001", 10));
+        assert!(!curator.filter("_c_2c6e3e1c-latch-0000000001", 10));
+        // The last 10 bytes start inside "é".
+        assert!(!curator.filter("xlock-é123456789", 10));
+
+        for kind in [LockPrefixKind::Shared { prefix: "n-" }, LockPrefixKind::Custom { lock_name: "n-" }] {
+            assert!(kind.filter("n-0000000001", 10));
+            assert!(kind.filter("n-é0000000001", 10));
+            assert!(!kind.filter("n-é123456789", 10));
+            assert!(!kind.filter("n-1", 10));
+        }
+    }
+
+    async fn get_data_with_reply(body: Vec<u8>) -> Result<(Vec<u8>, Stat)> {
+        let (sender, mut requests) = mpsc::unbounded();
+        let (_state_sender, state_receiver) = asyncs::sync::watch::channel(SessionState::SyncConnected);
+        let client = Client::new(
+            OwnedChroot::default(),
+            Version(3, 9, 0),
+            SessionInfo::new(SessionId(1), Vec::new()),
+            Arc::new(AtomicU32::new(10)),
+            usize::MAX,
+            Arc::new(sender),
+            StateWatcher::new(state_receiver),
+        );
+        let reply = client.get_data("/a");
+        let Some(Request::Session(operation)) = futures::StreamExt::next(&mut requests).await else {
+            panic!("expect get_data request")
+        };
+        operation.responser.send(Ok((body, WatchReceiver::None)));
+        reply.await
+    }
+
+    #[asyncs::test]
+    async fn get_data_malformed_reply() {
+        let mut stat = Vec::new();
+        Stat::new_invalid().serialize(&mut stat);
+        let insufficient = |entity| Error::UnmarshalError { entity, reason: &"insufficient buf" };
+
+        let body = [&[0, 0, 0, 3, b'a', b'b', b'c'][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await).is_equal_to(Ok((b"abc".to_vec(), Stat::new_invalid())));
+        let body = [&[0xff, 0xff, 0xff, 0xff][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await).is_equal_to(Ok((vec![], Stat::new_invalid())));
+
+        // Body shorter than stat.
+        assert_that!(get_data_with_reply(vec![]).await.unwrap_err()).is_equal_to(insufficient("node data"));
+        assert_that!(get_data_with_reply(vec![0; 10]).await.unwrap_err()).is_equal_to(insufficient("node stat"));
+
+        // Data length does not match body.
+        assert_that!(get_data_with_reply(vec![0; 70]).await.unwrap_err()).is_equal_to(insufficient("node stat"));
+        let body = [&[0, 0, 0, 100, b'a', b'b', b'c'][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await.unwrap_err()).is_equal_to(insufficient("node data"));
     }
 
     #[test_log::test(asyncs::test)]
