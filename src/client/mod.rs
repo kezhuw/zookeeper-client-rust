@@ -593,10 +593,10 @@ impl Client {
         let receiver = self.send_request(OpCode::GetData, &request);
         Ok(async move {
             let (mut body, watcher) = receiver.await?;
-            let data_len = body.len() - Stat::record_len();
-            let mut stat_buf = &body[data_len..];
-            let stat = record::unmarshal(&mut stat_buf)?;
-            body.truncate(data_len);
+            let mut buf = body.as_slice();
+            let data_len = record::unmarshal_entity::<&[u8]>(&"node data", &mut buf)?.len();
+            let stat = record::unmarshal_entity(&"node stat", &mut buf)?;
+            body.truncate(data_len + 4);
             drop(body.drain(..4));
             Ok((body, stat, watcher))
         })
@@ -2324,6 +2324,7 @@ mod tests {
     use assertor::*;
 
     use super::*;
+    use crate::record::SerializableRecord;
 
     #[test]
     fn test_create_options_validate() {
@@ -2361,6 +2362,47 @@ mod tests {
             .with_ancestor_options(CreateMode::PersistentSequential.with_acls(Acls::anyone_all()))
             .unwrap_err())
         .is_equal_to(Error::BadArguments(&"directory node must not be sequential"));
+    }
+
+    async fn get_data_with_reply(body: Vec<u8>) -> Result<(Vec<u8>, Stat)> {
+        let (sender, mut requests) = mpsc::unbounded();
+        let (_state_sender, state_receiver) = asyncs::sync::watch::channel(SessionState::SyncConnected);
+        let client = Client::new(
+            OwnedChroot::default(),
+            Version(3, 9, 0),
+            SessionInfo::new(SessionId(1), Vec::new()),
+            Duration::from_secs(10),
+            usize::MAX,
+            Arc::new(sender),
+            StateWatcher::new(state_receiver),
+        );
+        let reply = client.get_data("/a");
+        let Some(Request::Session(operation)) = futures::StreamExt::next(&mut requests).await else {
+            panic!("expect get_data request")
+        };
+        operation.responser.send(Ok((body, WatchReceiver::None)));
+        reply.await
+    }
+
+    #[asyncs::test]
+    async fn get_data_malformed_reply() {
+        let mut stat = Vec::new();
+        Stat::new_invalid().serialize(&mut stat);
+        let insufficient = |entity| Error::UnmarshalError { entity, reason: &"insufficient buf" };
+
+        let body = [&[0, 0, 0, 3, b'a', b'b', b'c'][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await).is_equal_to(Ok((b"abc".to_vec(), Stat::new_invalid())));
+        let body = [&[0xff, 0xff, 0xff, 0xff][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await).is_equal_to(Ok((vec![], Stat::new_invalid())));
+
+        // Body shorter than stat.
+        assert_that!(get_data_with_reply(vec![]).await.unwrap_err()).is_equal_to(insufficient("node data"));
+        assert_that!(get_data_with_reply(vec![0; 10]).await.unwrap_err()).is_equal_to(insufficient("node stat"));
+
+        // Data length does not match body.
+        assert_that!(get_data_with_reply(vec![0; 70]).await.unwrap_err()).is_equal_to(insufficient("node stat"));
+        let body = [&[0, 0, 0, 100, b'a', b'b', b'c'][..], &stat[..]].concat();
+        assert_that!(get_data_with_reply(body).await.unwrap_err()).is_equal_to(insufficient("node data"));
     }
 
     #[test_log::test(asyncs::test)]

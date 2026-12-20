@@ -19,6 +19,7 @@ use crate::deadline::Deadline;
 use crate::endpoint::{EndpointRef, IterableEndpoints};
 #[cfg(feature = "tls")]
 use crate::tls::TlsClient;
+use crate::util;
 
 #[derive(Debug)]
 pub enum Connection {
@@ -198,7 +199,7 @@ impl Connector {
             #[cfg(not(feature = "tls"))]
             return Err(Error::new(ErrorKind::Unsupported, "tls not supported"));
         }
-        TcpStream::connect((endpoint.host, endpoint.port)).await.map(Connection::new_raw)
+        util::connect_tcp(endpoint.host, endpoint.port).await.map(Connection::new_raw)
     }
 
     pub async fn connect(&self, endpoint: EndpointRef<'_>, deadline: &mut Deadline) -> Result<Connection> {
@@ -250,7 +251,9 @@ impl Connector {
 mod tests {
     use std::io::ErrorKind;
 
-    use super::Connector;
+    use async_net::TcpListener;
+
+    use super::{Connection, Connector};
     use crate::deadline::Deadline;
     use crate::endpoint::EndpointRef;
 
@@ -260,5 +263,18 @@ mod tests {
         let endpoint = EndpointRef::new("host1", 2181, true);
         let err = connector.connect(endpoint, &mut Deadline::never()).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
+
+    #[asyncs::test]
+    async fn nodelay() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = EndpointRef::new("127.0.0.1", port, false);
+        let conn = Connector::new().connect(endpoint, &mut Deadline::never()).await.unwrap();
+        match conn {
+            Connection::Raw(stream) => assert!(stream.nodelay().unwrap()),
+            #[cfg(feature = "tls")]
+            Connection::Tls(_) => unreachable!(),
+        }
     }
 }
