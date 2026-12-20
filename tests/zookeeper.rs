@@ -2421,6 +2421,22 @@ fn generate_client_cert(cn: &str, issuer: &Issuer<'_, KeyPair>) -> (Certificate,
 #[cfg(feature = "tls")]
 #[asyncs::test]
 #[test_log::test]
+async fn test_tls_invalid_server_name() {
+    let cluster = Cluster::with_options(Default::default(), Some(Encryption::Tls)).await;
+    let port = cluster.by_id(1).get_host_port_ipv4(2181).unwrap();
+
+    // "127.1" resolves to 127.0.0.1 but is not a valid tls server name.
+    let invalid = format!("tcp+tls://127.1:{port}");
+    let err = cluster.connector().with_fail_eagerly().connect(&invalid).await.unwrap_err();
+    assert_eq!(err, zk::Error::NoHosts);
+
+    let client = cluster.connector().connect(&format!("{invalid},tcp+tls://127.0.0.1:{port}")).await.unwrap();
+    client.list_children("/").await.unwrap();
+}
+
+#[cfg(feature = "tls")]
+#[asyncs::test]
+#[test_log::test]
 async fn test_tls() {
     let cluster = Cluster::with_options(Default::default(), Some(Encryption::Tls)).await;
     let client = cluster.client(None).await;
