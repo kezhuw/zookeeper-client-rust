@@ -235,6 +235,8 @@ struct SessionShared {
 /// * All methods construct resulting future by sending request synchronously and polling output
 ///   asynchronously. This guarantees that requests are sending to server in the order of method
 ///   call but not future evaluation.
+/// * Requests made while disconnected wait for the next connection attempt. They fail with
+///   [Error::ConnectionLoss] if it fails, as in the Java client.
 #[derive(Clone, Debug)]
 pub struct Client {
     chroot: OwnedChroot,
@@ -1824,7 +1826,7 @@ impl Connector {
         let builder = builder.with_tls(self.tls);
         #[cfg(any(feature = "sasl-digest-md5", feature = "sasl-gssapi"))]
         let builder = builder.with_sasl(self.sasl);
-        let (sender, receiver) = mpsc::unbounded();
+        let (sender, mut receiver) = mpsc::unbounded();
         let sender = Arc::new(sender);
         let mut session = builder.build(Arc::downgrade(&sender))?;
         let mut endpoints = IterableEndpoints::from(endpoints.as_slice());
@@ -1835,7 +1837,7 @@ impl Connector {
         }
         let mut buf = Vec::with_capacity(4096);
         let mut depot = Depot::new();
-        let conn = session.start(&mut endpoints, &mut buf, &mut depot).await?;
+        let conn = session.start(&mut endpoints, &mut buf, &mut depot, &mut receiver).await?;
         let session_info = session.session.clone();
         let session_timeout = session.shared_session_timeout.clone();
         let mut state_watcher = StateWatcher::new(session.subscribe_state());

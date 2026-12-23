@@ -194,6 +194,11 @@ impl Depot {
         !self.writing_slices.is_empty()
     }
 
+    /// Parks an auth to send after session reestablishment, same as interrupted ones.
+    pub fn push_pending_auth(&mut self, operation: SessionOperation) {
+        self.pending_authes.push(operation);
+    }
+
     pub fn start(&mut self) {
         let mut pending_authes = std::mem::take(&mut self.pending_authes);
         for operation in pending_authes.drain(..) {
