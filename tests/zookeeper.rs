@@ -2341,6 +2341,70 @@ async fn test_client_drop() {
 
 #[asyncs::test]
 #[test_log::test]
+async fn test_client_expiry_off() {
+    // Fixed host port to reconnect after server restart.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let container = zookeeper_image(Default::default())
+        .with_mapped_port(port, testcontainers::core::ContainerPort::Tcp(2181))
+        .start()
+        .unwrap();
+    let endpoint = format!("127.0.0.1:{port}");
+
+    let connector = zk::Client::connector().with_session_timeout(Duration::from_secs(6));
+    let client = connector.clone().with_client_expiry(false).connect(&endpoint).await.unwrap();
+    let expiring_client = connector.clone().connect(&endpoint).await.unwrap();
+    client.create("/ephemeral", b"", &zk::CreateMode::Ephemeral.with_acls(zk::Acls::anyone_all())).await.unwrap();
+
+    let mut state_watcher = client.state_watcher();
+    let mut expiring_state_watcher = expiring_client.state_watcher();
+
+    // Server restores sessions after restart, so they survive an outage longer than 7/5 of session
+    // timeout unless client expires them.
+    container.stop().unwrap();
+    expiring_state_watcher.wait(zk::SessionState::Expired, None).await;
+    assert_that!(state_watcher.state()).is_equal_to(zk::SessionState::Disconnected);
+
+    container.start().unwrap();
+    state_watcher.wait(zk::SessionState::SyncConnected, None).await;
+    let stat = client.check_stat("/ephemeral").await.unwrap().unwrap();
+    assert_that!(stat.ephemeral_owner).is_equal_to(client.session_id().0);
+
+    // Session expired by server is still reported.
+    Timer::after(client.session_timeout() * 2).await;
+    assert_that!(connector
+        .with_client_expiry(false)
+        .with_session(expiring_client.session().clone())
+        .connect(&endpoint)
+        .await
+        .unwrap_err())
+    .is_equal_to(zk::Error::SessionExpired);
+}
+
+#[asyncs::test]
+#[test_log::test]
+async fn test_client_expiry_off_client_dropped() {
+    let cluster = Cluster::new().await;
+    let client = cluster
+        .custom_client(None, |connector| {
+            connector.with_session_timeout(Duration::from_secs(4)).with_client_expiry(false)
+        })
+        .await
+        .unwrap();
+    let mut state_watcher = client.state_watcher();
+
+    cluster.stop();
+    assert_that!(state_watcher.changed().await).is_equal_to(zk::SessionState::Disconnected);
+
+    // Client side expiry is off, so session task quits once all clients are dropped.
+    drop(client);
+    select! {
+        state = state_watcher.changed() => assert_that!(state).is_equal_to(zk::SessionState::Closed),
+        _ = Timer::after(Duration::from_secs(20)) => panic!("session task keeps running after all clients dropped"),
+    }
+}
+
+#[asyncs::test]
+#[test_log::test]
 async fn test_client_detach() {
     let cluster = Cluster::new().await;
     let client = cluster.custom_client(None, |connector| connector.with_detached()).await.unwrap();
