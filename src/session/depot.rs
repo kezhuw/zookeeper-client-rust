@@ -6,7 +6,7 @@ use hashbrown::HashMap;
 use strum::IntoEnumIterator;
 use tracing::debug;
 
-use super::request::{MarshalledRequest, OpStat, Operation, SessionOperation};
+use super::request::{ConnectOperation, MarshalledRequest, OpStat, Operation, SessionOperation};
 use super::types::WatchMode;
 use super::xid::Xid;
 use crate::error::Error;
@@ -24,9 +24,7 @@ pub struct Depot {
 
     writing_slices: Vec<IoSlice<'static>>,
     writing_operations: VecDeque<Operation>,
-    written_operations: HashMap<i32, SessionOperation>,
-    // SetWatches requests share one xid, so their replies are matched in order.
-    written_set_watches: VecDeque<SessionOperation>,
+    written_operations: VecDeque<SessionOperation>,
 
     sasl: bool,
     pending_operations: VecDeque<SessionOperation>,
@@ -45,8 +43,7 @@ impl Depot {
             pending_authes: Vec::with_capacity(5),
             writing_slices: Vec::with_capacity(writing_capacity),
             writing_operations: VecDeque::with_capacity(writing_capacity),
-            written_operations: HashMap::with_capacity(128),
-            written_set_watches: VecDeque::new(),
+            written_operations: VecDeque::with_capacity(128),
             pending_operations: VecDeque::with_capacity(32),
             watching_paths: HashMap::with_capacity(32),
             unwatching_paths: HashMap::with_capacity(32),
@@ -61,7 +58,6 @@ impl Depot {
         self.writing_slices.clear();
         self.writing_operations.clear();
         self.written_operations.clear();
-        self.written_set_watches.clear();
         self.pending_operations.clear();
         self.watching_paths.clear();
         self.unwatching_paths.clear();
@@ -69,16 +65,13 @@ impl Depot {
 
     /// Error out ongoing operations except authes.
     pub fn error(&mut self, err: &Error) {
-        self.written_operations.drain().for_each(|(_, operation)| {
+        self.written_operations.drain(..).for_each(|operation| {
             if operation.request.get_code() == OpCode::Auth {
                 self.pending_authes.push(operation);
                 return;
             }
             operation.responser.send(Err(err.clone()));
         });
-        for operation in self.written_set_watches.drain(..) {
-            operation.responser.send(Err(err.clone()));
-        }
         self.writing_operations.drain(..).for_each(|operation| {
             if let Operation::Session(operation) = operation {
                 if operation.request.get_code() == OpCode::Auth {
@@ -106,21 +99,21 @@ impl Depot {
 
     /// Check whether there is any ongoing operations.
     pub fn is_empty(&self) -> bool {
-        self.writing_operations.is_empty()
-            && self.written_operations.is_empty()
-            && self.written_set_watches.is_empty()
-            && self.pending_operations.is_empty()
+        self.writing_operations.is_empty() && self.written_operations.is_empty() && self.pending_operations.is_empty()
     }
 
     pub fn pop_request(&mut self, xid: i32) -> Result<SessionOperation, Error> {
-        let operation = if xid == PredefinedXid::SetWatches as i32 {
-            self.written_set_watches.pop_front()
-        } else {
-            self.written_operations.remove(&xid)
-        };
-        match operation {
-            None => Err(Error::UnexpectedError(format!("recv response with xid {xid} but no pending request"))),
+        match self.written_operations.pop_front() {
+            None => Err(Error::UnexpectedError(format!("receive response with xid {xid} but no pending request"))),
             Some(operation) => {
+                let expected_xid = operation.request.get_xid();
+                if expected_xid != xid {
+                    let op_code = operation.request.get_code();
+                    self.written_operations.push_front(operation);
+                    return Err(Error::UnexpectedError(format!(
+                        "receive response with xid {xid} but expect {expected_xid} for {op_code}"
+                    )));
+                }
                 if self.written_operations.is_empty() {
                     self.shrink();
                 }
@@ -158,7 +151,11 @@ impl Depot {
         self.pop_request(PredefinedXid::Ping.into()).map(|_| ())
     }
 
-    pub fn push_operation(&mut self, operation: Operation) {
+    pub fn push_connect(&mut self, connect: ConnectOperation) {
+        self.push_operation(Operation::Connect(connect));
+    }
+
+    fn push_operation(&mut self, operation: Operation) {
         let buf = unsafe { std::mem::transmute::<&[u8], &'_ [u8]>(operation.get_data()) };
         self.writing_operations.push_back(operation);
         self.writing_slices.push(IoSlice::new(buf));
@@ -302,12 +299,7 @@ impl Depot {
                     None
                 })
                 .for_each(|operation| {
-                    let xid = operation.request.get_xid();
-                    if xid == PredefinedXid::SetWatches as i32 {
-                        self.written_set_watches.push_back(operation);
-                    } else {
-                        self.written_operations.insert(xid, operation);
-                    }
+                    self.written_operations.push_back(operation);
                 });
         }
         if written_bytes != 0 {
@@ -350,7 +342,7 @@ mod tests {
         while depot.has_pending_writes() {
             futures::executor::block_on(depot.write_to(&mut written)).unwrap();
         }
-        let xids: Vec<i32> = depot.written_operations.keys().copied().collect();
+        let xids: Vec<i32> = depot.written_operations.iter().map(|op| op.request.get_xid()).collect();
         for xid in xids {
             depot.pop_request(xid).unwrap();
         }

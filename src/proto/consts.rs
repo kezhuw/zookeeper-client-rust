@@ -14,8 +14,12 @@ pub enum PredefinedXid {
     /// multiple auth requests in network.
     ///
     /// auth-xid: https://github.com/apache/zookeeper/blob/de7c5869d372e46af43979134d0e30b49d2319b1/zookeeper-server/src/main/java/org/apache/zookeeper/server/ZooKeeperServer.java#L1621
-    Auth = -4,
-    SetWatches = -8,
+    _Auth = -4,
+
+    /// ZooKeeper server also [uses xid from header](set-watches-xid) to reply SetWatches requeust.
+    ///
+    /// set-watches-xid: https://github.com/apache/zookeeper/blob/de7c5869d372e46af43979134d0e30b49d2319b1/zookeeper-server/src/main/java/org/apache/zookeeper/server/FinalRequestProcessor.java#L604
+    _SetWatches = -8,
 }
 
 #[repr(i32)]

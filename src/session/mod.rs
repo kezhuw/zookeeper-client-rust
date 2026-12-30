@@ -24,15 +24,7 @@ use tracing::{debug, info, instrument, warn, Span};
 use self::connection::{AsyncReadToBuf, Connection, Connector};
 pub use self::depot::Depot;
 use self::event::WatcherEvent;
-pub use self::request::{
-    ConnectOperation,
-    MarshalledRequest,
-    OpStat,
-    Operation,
-    Request,
-    SessionOperation,
-    StateReceiver,
-};
+pub use self::request::{ConnectOperation, MarshalledRequest, OpStat, Request, SessionOperation, StateReceiver};
 pub use self::types::{EventType, SessionId, SessionInfo, SessionState, WatchedEvent};
 use self::watch::WatchManager;
 pub use self::watch::{OneshotReceiver, PersistentReceiver, WatchReceiver};
@@ -698,7 +690,7 @@ impl Session {
         };
         debug!("sending connect request: {request:?}");
         let operation = ConnectOperation::new(&request);
-        depot.push_operation(Operation::Connect(operation));
+        depot.push_connect(operation);
     }
 
     #[cfg(any(feature = "sasl-digest-md5", feature = "sasl-gssapi"))]
