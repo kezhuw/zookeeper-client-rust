@@ -9,7 +9,7 @@ use tracing::error;
 
 use super::depot::Depot;
 use super::event::WatcherEvent;
-use super::request::{Operation, Request, SessionOperation};
+use super::request::{Request, SessionOperation};
 use super::types::{EventType, SessionState, WatchMode, WatchedEvent};
 use crate::proto::{ErrorCode, OpCode, SetWatchesRequest};
 use crate::util::{Ref, ShrinkSparse, ToRef};
@@ -393,7 +393,7 @@ impl WatchManager {
         let (n, op_code) = if i <= 2 { (3, OpCode::SetWatches) } else { (5, OpCode::SetWatches2) };
         let request = SetWatchesRequest { relative_zxid: last_zxid, paths: &paths[..n] };
         let operation = SessionOperation::new(op_code, &request);
-        depot.push_operation(Operation::Session(operation));
+        depot.push_session(operation);
         paths[..=i].iter_mut().for_each(|v| v.clear());
     }
 
